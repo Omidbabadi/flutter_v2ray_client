@@ -48,6 +48,15 @@ public final class V2rayCoreManager {
     private long totalDownload, totalUpload, uploadSpeed, downloadSpeed;
     private String SERVICE_DURATION = "00:00:00";
 
+    /** Public stop reason sent when the traffic limit stops the tunnel. */
+    public static final String STOP_REASON_TRAFFIC_LIMIT = "TRAFFIC_LIMIT_REACHED";
+    /** Bytes (upload + download) this session may use. 0 = no limit. */
+    private long trafficLimitBytes = 0;
+    /** Session totals when the current tunnel started, so the limit counts this session only. */
+    private long trafficLimitBaseline = 0;
+    /** Why the tunnel was stopped, sent with the disconnected status. Null = normal stop. */
+    private String stopReason = null;
+
     public static V2rayCoreManager getInstance() {
         if (INSTANCE == null) {
             synchronized (V2rayCoreManager.class) {
@@ -82,6 +91,15 @@ public final class V2rayCoreManager {
                     uploadSpeed = delta[1];
                     totalDownload = totalDownload + downloadSpeed;
                     totalUpload = totalUpload + uploadSpeed;
+
+                    if (trafficLimitBytes > 0 && stopReason == null
+                            && (totalDownload + totalUpload - trafficLimitBaseline) >= trafficLimitBytes) {
+                        Log.i("V2rayCoreManager", "Traffic limit of " + trafficLimitBytes
+                                + " bytes reached, stopping the tunnel.");
+                        stopReason = STOP_REASON_TRAFFIC_LIMIT;
+                        stopCore();
+                        return;
+                    }
                 }
                 SERVICE_DURATION = Utilities.convertIntToTwoDigit(hours) + ":" + Utilities.convertIntToTwoDigit(minutes)
                         + ":" + Utilities.convertIntToTwoDigit(seconds);
@@ -233,6 +251,9 @@ public final class V2rayCoreManager {
      *              Pass 0 for proxy-only mode.
      */
     public boolean startCore(final V2rayConfig v2rayConfig, int tunFd) {
+        stopReason = null;
+        trafficLimitBytes = Math.max(0, v2rayConfig.TRAFFIC_LIMIT_BYTES);
+        trafficLimitBaseline = totalDownload + totalUpload;
         makeDurationTimer(v2rayServicesListener.getService().getApplicationContext(),
                 v2rayConfig.ENABLE_TRAFFIC_STATICS);
         V2RAY_STATE = AppConfigs.V2RAY_STATES.V2RAY_CONNECTING;
@@ -322,6 +343,9 @@ public final class V2rayCoreManager {
             connection_info_intent.putExtra("DOWNLOAD_SPEED", downloadSpeed);
             connection_info_intent.putExtra("UPLOAD_TRAFFIC", totalUpload);
             connection_info_intent.putExtra("DOWNLOAD_TRAFFIC", totalDownload);
+            if (stopReason != null) {
+                connection_info_intent.putExtra("STOP_REASON", stopReason);
+            }
             try {
                 context.sendBroadcast(connection_info_intent);
             } catch (Exception e) {

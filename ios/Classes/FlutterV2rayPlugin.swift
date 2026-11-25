@@ -27,6 +27,12 @@ public class FlutterV2rayPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
     private var lastRawDownload: Int64 = 0
     private var lastRawUpload: Int64 = 0
     private var currentState: String = "DISCONNECTED"
+
+    // Traffic limit: stop the tunnel once upload + download reaches it (0 = no limit).
+    static let stopReasonTrafficLimit = "TRAFFIC_LIMIT_REACHED"
+    private var trafficLimitBytes: Int64 = 0
+    // Why the tunnel was stopped, sent as the 7th status field ("" = normal stop).
+    private var stopReason: String = ""
     private var activeApiPort: Int = 10085
     private var activeLocalProxyPort: Int?
 
@@ -178,8 +184,11 @@ public class FlutterV2rayPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         let rawConfig = (args["config"] as? String) ?? ""
         let proxyOnly = (args["proxy_only"] as? Bool) ?? false
         let bypassSubnets = (args["bypass_subnets"] as? [String]) ?? []
+        let limit = (args["traffic_limit_bytes"] as? NSNumber)?.int64Value ?? 0
 
         self.isProxyOnlyMode = proxyOnly
+        self.trafficLimitBytes = max(0, limit)
+        self.stopReason = ""
         resetTrafficMetrics()
 
         if proxyOnly {
@@ -564,6 +573,27 @@ public class FlutterV2rayPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         }
         lastRawDownload = newDownload
         lastRawUpload = newUpload
+        enforceTrafficLimitIfNeeded()
+    }
+
+    /// Stops the tunnel once this session's upload + download reaches the limit.
+    /// Note: this runs in the app process, so in VPN mode it only applies while
+    /// the app is alive; the PacketTunnel extension does not enforce it itself.
+    private func enforceTrafficLimitIfNeeded() {
+        guard trafficLimitBytes > 0,
+              stopReason.isEmpty,
+              totalDownload + totalUpload >= trafficLimitBytes else {
+            return
+        }
+        stopReason = FlutterV2rayPlugin.stopReasonTrafficLimit
+        V2rayLogManager.shared.log(
+            "Traffic limit of \(trafficLimitBytes) bytes reached, stopping the tunnel",
+            level: "I",
+            tag: "FlutterV2rayPlugin"
+        )
+        DispatchQueue.main.async { [weak self] in
+            self?.handleStopV2Ray(result: { _ in })
+        }
     }
 
     private func resetTrafficMetrics() {
@@ -595,7 +625,8 @@ public class FlutterV2rayPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
             String(downloadSpeed),
             String(totalUpload),
             String(totalDownload),
-            currentState
+            currentState,
+            stopReason
         ]
         sink(payload)
     }

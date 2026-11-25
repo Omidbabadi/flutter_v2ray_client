@@ -58,6 +58,8 @@ abstract class FlutterV2rayPlatform extends PlatformInterface {
   /// [blockedApps] is an optional list of apps to block.
   /// [bypassSubnets] is an optional list of subnets to bypass.
   /// [proxyOnly] is a boolean indicating whether to use proxy-only mode (default is false).
+  /// [trafficLimitBytes] stops the tunnel natively once upload + download for
+  /// this session reaches it (0 = no limit).
   /// Returns a [Future] that completes when the connection starts.
   Future<void> startV2Ray({
     required String remark,
@@ -66,6 +68,7 @@ abstract class FlutterV2rayPlatform extends PlatformInterface {
     List<String>? blockedApps,
     List<String>? bypassSubnets,
     bool proxyOnly = false,
+    int trafficLimitBytes = 0,
   }) {
     throw UnimplementedError('startV2Ray() has not been implemented.');
   }

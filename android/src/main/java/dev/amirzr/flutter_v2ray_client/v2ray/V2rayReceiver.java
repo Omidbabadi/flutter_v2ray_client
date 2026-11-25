@@ -47,6 +47,10 @@ public class V2rayReceiver extends BroadcastReceiver {
                 list.add("DISCONNECTED");
             }
 
+            // Why the tunnel stopped (e.g. TRAFFIC_LIMIT_REACHED), empty otherwise.
+            String stopReason = intent.getStringExtra("STOP_REASON");
+            list.add(stopReason != null ? stopReason : "");
+
             vpnStatusSink.success(list);
         } catch (Exception e) {
             Log.e("V2rayReceiver", "onReceive failed", e);

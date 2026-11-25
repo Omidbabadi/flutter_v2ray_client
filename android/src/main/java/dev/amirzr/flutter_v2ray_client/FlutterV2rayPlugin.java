@@ -111,8 +111,11 @@ public class FlutterV2rayPlugin implements FlutterPlugin, ActivityAware, PluginR
                     } else {
                         V2rayController.changeConnectionMode(AppConfigs.V2RAY_CONNECTION_MODES.VPN_TUN);
                     }
+                    Object limitArg = call.argument("traffic_limit_bytes");
+                    long trafficLimitBytes = limitArg instanceof Number ? ((Number) limitArg).longValue() : 0L;
                     V2rayController.StartV2ray(binding.getApplicationContext(), call.argument("remark"),
-                            call.argument("config"), call.argument("blocked_apps"), call.argument("bypass_subnets"));
+                            call.argument("config"), call.argument("blocked_apps"), call.argument("bypass_subnets"),
+                            trafficLimitBytes);
                     result.success(null);
                     break;
                 case "stopV2Ray":

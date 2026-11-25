@@ -61,6 +61,10 @@ class V2ray {
   /// [bypassSubnets] is an optional list of subnets to bypass the VPN.
   /// [proxyOnly] is a boolean indicating whether to run in proxy-only mode.
   /// [notificationDisconnectButtonName] is the text for the disconnect button in notifications.
+  /// [trafficLimitBytes] stops the tunnel natively once this session's
+  /// upload + download reaches it, even while the app is in the background.
+  /// The disconnected status then has [V2RayStatus.isTrafficLimitReached] set.
+  /// 0 (default) means no limit.
   /// Throws an [ArgumentError] if the config is not valid JSON.
   /// Returns a [Future] that completes when the service starts.
   Future<void> startV2Ray({
@@ -70,6 +74,7 @@ class V2ray {
     List<String>? bypassSubnets,
     bool proxyOnly = false,
     String notificationDisconnectButtonName = 'DISCONNECT',
+    int trafficLimitBytes = 0,
   }) async {
     try {
       if (jsonDecode(config) == null) {
@@ -86,6 +91,7 @@ class V2ray {
       proxyOnly: proxyOnly,
       bypassSubnets: bypassSubnets,
       notificationDisconnectButtonName: notificationDisconnectButtonName,
+      trafficLimitBytes: trafficLimitBytes < 0 ? 0 : trafficLimitBytes,
     );
   }
 

@@ -39,6 +39,7 @@ class MethodChannelFlutterV2ray extends FlutterV2rayPlatform {
           upload: int.tryParse(event[3].toString()) ?? 0,
           download: int.tryParse(event[4].toString()) ?? 0,
           state: event[5].toString(),
+          stopReason: event.length >= 7 ? event[6].toString() : '',
         ));
       }
     });
@@ -61,6 +62,7 @@ class MethodChannelFlutterV2ray extends FlutterV2rayPlatform {
     List<String>? blockedApps,
     List<String>? bypassSubnets,
     bool proxyOnly = false,
+    int trafficLimitBytes = 0,
   }) async {
     await methodChannel.invokeMethod('startV2Ray', {
       'remark': remark,
@@ -69,6 +71,7 @@ class MethodChannelFlutterV2ray extends FlutterV2rayPlatform {
       'bypass_subnets': bypassSubnets,
       'proxy_only': proxyOnly,
       'notificationDisconnectButtonName': notificationDisconnectButtonName,
+      'traffic_limit_bytes': trafficLimitBytes,
     });
   }
 

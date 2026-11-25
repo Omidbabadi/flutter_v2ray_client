@@ -49,9 +49,24 @@ public class V2rayController {
 
     public static void StartV2ray(final Context context, final String remark, final String config,
             final ArrayList<String> blocked_apps, final ArrayList<String> bypass_subnets) {
+        StartV2ray(context, remark, config, blocked_apps, bypass_subnets, 0);
+    }
+
+    /**
+     * @param traffic_limit_bytes stop the tunnel natively once upload + download
+     *                            reaches this many bytes. 0 or less = no limit.
+     */
+    public static void StartV2ray(final Context context, final String remark, final String config,
+            final ArrayList<String> blocked_apps, final ArrayList<String> bypass_subnets,
+            final long traffic_limit_bytes) {
         AppConfigs.V2RAY_CONFIG = Utilities.parseV2rayJsonFile(remark, config, blocked_apps, bypass_subnets);
         if (AppConfigs.V2RAY_CONFIG == null) {
             return;
+        }
+        AppConfigs.V2RAY_CONFIG.TRAFFIC_LIMIT_BYTES = Math.max(0, traffic_limit_bytes);
+        if (traffic_limit_bytes > 0) {
+            // The limit is enforced from the traffic counters, so they must run.
+            AppConfigs.V2RAY_CONFIG.ENABLE_TRAFFIC_STATICS = true;
         }
         Intent start_intent;
         if (AppConfigs.V2RAY_CONNECTION_MODE == AppConfigs.V2RAY_CONNECTION_MODES.PROXY_ONLY) {

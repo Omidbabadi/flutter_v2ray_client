@@ -13,6 +13,8 @@ public class V2rayConfig implements Serializable {
     public ArrayList<String> BYPASS_SUBNETS = null;
     public String V2RAY_FULL_JSON_CONFIG = null;
     public boolean ENABLE_TRAFFIC_STATICS = false;
+    /** Stop the tunnel once upload + download reaches this many bytes. 0 = no limit. */
+    public long TRAFFIC_LIMIT_BYTES = 0;
     public String REMARK = "";
     public String APPLICATION_NAME;
     public String NOTIFICATION_DISCONNECT_BUTTON_NAME;

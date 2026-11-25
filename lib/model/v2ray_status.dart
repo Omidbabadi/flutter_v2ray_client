@@ -21,6 +21,17 @@ class V2RayStatus {
   /// The current connection state (e.g., 'CONNECTED', 'DISCONNECTED').
   final String state;
 
+  /// Why the native side stopped the tunnel, or an empty string for a normal
+  /// stop. See [V2RayStatus.trafficLimitReached].
+  final String stopReason;
+
+  /// Stop reason sent when the `trafficLimitBytes` passed to `startV2Ray`
+  /// was used up and the tunnel was stopped natively.
+  static const String trafficLimitReached = 'TRAFFIC_LIMIT_REACHED';
+
+  /// True if this status reports that the traffic limit stopped the tunnel.
+  bool get isTrafficLimitReached => stopReason == trafficLimitReached;
+
   /// Creates a new V2RayStatus instance with the given parameters.
   ///
   /// [duration] defaults to '00:00:00' if not provided.
@@ -36,5 +47,6 @@ class V2RayStatus {
     this.upload = 0,
     this.download = 0,
     this.state = 'DISCONNECTED',
+    this.stopReason = '',
   });
 }
