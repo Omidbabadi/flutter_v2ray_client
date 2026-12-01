@@ -1,3 +1,4 @@
+import 'package:flutter_v2ray_client/model/v2ray_service_state.dart';
 import 'package:flutter_v2ray_client/model/v2ray_status.dart';
 import 'package:plugin_platform_interface/plugin_platform_interface.dart';
 
@@ -119,6 +120,14 @@ abstract class FlutterV2rayPlatform extends PlatformInterface {
   Future<bool> clearLogs() async {
     throw UnimplementedError(
       'clearLogs() has not been implemented.',
+    );
+  }
+
+  /// Asks the native side whether the V2Ray service is running right now,
+  /// and how the last session ended if it isn't.
+  Future<V2RayServiceState> getServiceState() async {
+    throw UnimplementedError(
+      'getServiceState() has not been implemented.',
     );
   }
 }

@@ -56,6 +56,13 @@ public final class V2rayCoreManager {
     private long trafficLimitBaseline = 0;
     /** Why the tunnel was stopped, sent with the disconnected status. Null = normal stop. */
     private String stopReason = null;
+    /**
+     * The service runs in its own process, so the app process can't read this
+     * object. How the last session ended (reason and traffic totals) is written
+     * to this file in the app's files dir, which both processes share, and
+     * removed when the next session starts.
+     */
+    public static final String LAST_STOP_FILE = "v2ray_last_stop.json";
 
     public static V2rayCoreManager getInstance() {
         if (INSTANCE == null) {
@@ -252,6 +259,7 @@ public final class V2rayCoreManager {
      */
     public boolean startCore(final V2rayConfig v2rayConfig, int tunFd) {
         stopReason = null;
+        clearLastStop(v2rayServicesListener.getService().getApplicationContext());
         trafficLimitBytes = Math.max(0, v2rayConfig.TRAFFIC_LIMIT_BYTES);
         trafficLimitBaseline = totalDownload + totalUpload;
         makeDurationTimer(v2rayServicesListener.getService().getApplicationContext(),
@@ -308,23 +316,31 @@ public final class V2rayCoreManager {
             Log.w("V2rayCoreManager", "Failed to cancel notification", e);
         }
 
+        // stopLoop() runs the core's shutdown() callback, which stops the
+        // service and clears v2rayServicesListener. Keep our own reference so
+        // the disconnected broadcast below is still sent.
+        final V2rayServicesListener listener = v2rayServicesListener;
         try {
             if (isV2rayCoreRunning()) {
                 if (coreController != null) {
                     coreController.stopLoop();
                 }
-                v2rayServicesListener.stopService();
+                if (listener != null) {
+                    listener.stopService();
+                }
                 Log.e(V2rayCoreManager.class.getSimpleName(), "stopCore success => v2ray core stopped.");
             } else {
                 Log.e(V2rayCoreManager.class.getSimpleName(), "stopCore failed => v2ray core not running.");
             }
-            sendDisconnectedBroadCast();
         } catch (Exception e) {
             Log.e(V2rayCoreManager.class.getSimpleName(), "stopCore failed =>", e);
+        } finally {
+            // Always tell the app, or it keeps showing a tunnel that is gone.
+            sendDisconnectedBroadCast(listener);
         }
     }
 
-    private void sendDisconnectedBroadCast() {
+    private void sendDisconnectedBroadCast(V2rayServicesListener listener) {
         V2RAY_STATE = AppConfigs.V2RAY_STATES.V2RAY_DISCONNECTED;
         SERVICE_DURATION = "00:00:00";
         seconds = 0;
@@ -332,8 +348,14 @@ public final class V2rayCoreManager {
         hours = 0;
         uploadSpeed = 0;
         downloadSpeed = 0;
-        if (v2rayServicesListener != null) {
-            Context context = v2rayServicesListener.getService().getApplicationContext();
+        if (listener == null) {
+            listener = v2rayServicesListener;
+        }
+        if (listener != null && listener.getService() != null) {
+            Context context = listener.getService().getApplicationContext();
+            // Saved before the broadcast: if the app isn't listening it can
+            // still find out later why and when the tunnel stopped.
+            writeLastStop(context);
             String packageName = context.getPackageName();
             Intent connection_info_intent = new Intent(packageName + ".V2RAY_CONNECTION_INFO");
             connection_info_intent.setPackage(packageName);
@@ -354,6 +376,52 @@ public final class V2rayCoreManager {
         }
         if (countDownTimer != null) {
             countDownTimer.cancel();
+        }
+    }
+
+    private void writeLastStop(Context context) {
+        try {
+            JSONObject json = new JSONObject();
+            json.put("stopReason", stopReason != null ? stopReason : "");
+            json.put("upload", totalUpload);
+            json.put("download", totalDownload);
+            json.put("stoppedAt", System.currentTimeMillis());
+            java.io.File file = new java.io.File(context.getFilesDir(), LAST_STOP_FILE);
+            try (java.io.FileOutputStream out = new java.io.FileOutputStream(file)) {
+                out.write(json.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            }
+        } catch (Exception e) {
+            Log.w("V2rayCoreManager", "Failed to save last stop info", e);
+        }
+    }
+
+    private static void clearLastStop(Context context) {
+        try {
+            //noinspection ResultOfMethodCallIgnored
+            new java.io.File(context.getFilesDir(), LAST_STOP_FILE).delete();
+        } catch (Exception e) {
+            Log.w("V2rayCoreManager", "Failed to clear last stop info", e);
+        }
+    }
+
+    /** What the service saved when the last session stopped, or null. Works from any process. */
+    public static JSONObject readLastStop(Context context) {
+        java.io.File file = new java.io.File(context.getFilesDir(), LAST_STOP_FILE);
+        if (!file.exists()) {
+            return null;
+        }
+        try (java.io.FileInputStream in = new java.io.FileInputStream(file)) {
+            byte[] bytes = new byte[(int) file.length()];
+            int read = 0;
+            while (read < bytes.length) {
+                int n = in.read(bytes, read, bytes.length - read);
+                if (n < 0) break;
+                read += n;
+            }
+            return new JSONObject(new String(bytes, 0, read, java.nio.charset.StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            Log.w("V2rayCoreManager", "Failed to read last stop info", e);
+            return null;
         }
     }
 

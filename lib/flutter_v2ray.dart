@@ -10,8 +10,10 @@ import 'package:flutter_v2ray_client/url/vless.dart';
 import 'package:flutter_v2ray_client/url/vmess.dart';
 
 import 'flutter_v2ray_platform_interface.dart';
+import 'model/v2ray_service_state.dart';
 import 'model/v2ray_status.dart';
 
+export 'model/v2ray_service_state.dart';
 export 'model/v2ray_status.dart';
 export 'url/url.dart';
 
@@ -134,6 +136,14 @@ class V2ray {
   /// Returns a [Future] that completes with a [String] representing the core version.
   Future<String> getCoreVersion() async {
     return FlutterV2rayPlatform.instance.getCoreVersion();
+  }
+
+  /// Whether the V2Ray service is running right now, and how the last
+  /// session ended if it isn't (for example stopped by the traffic limit
+  /// while the app was closed). Use it on app start and resume instead of a
+  /// saved "connected" flag.
+  Future<V2RayServiceState> getServiceState() async {
+    return FlutterV2rayPlatform.instance.getServiceState();
   }
 
   /// Retrieves V2Ray logs from the system logcat.

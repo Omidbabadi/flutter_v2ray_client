@@ -158,6 +158,31 @@ public class V2rayController {
         return AppConfigs.V2RAY_STATE;
     }
 
+    /**
+     * True while this app's V2Ray service is running. The service lives in its
+     * own process, so {@link #getConnectionState()} in a freshly started app
+     * process only becomes right after the first status broadcast; this asks
+     * the system instead. Since Android 8 the system only lists the caller's
+     * own services, which is all we need.
+     */
+    @SuppressWarnings("deprecation")
+    public static boolean isServiceRunning(final Context context) {
+        android.app.ActivityManager manager =
+                (android.app.ActivityManager) context.getSystemService(Context.ACTIVITY_SERVICE);
+        if (manager == null) {
+            return false;
+        }
+        String vpnService = V2rayVPNService.class.getName();
+        String proxyService = V2rayProxyOnlyService.class.getName();
+        for (android.app.ActivityManager.RunningServiceInfo info : manager.getRunningServices(Integer.MAX_VALUE)) {
+            String name = info.service.getClassName();
+            if ((name.equals(vpnService) || name.equals(proxyService)) && (info.started || info.foreground)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     public static String getCoreVersion() {
         return Libv2ray.checkVersionX();
     }

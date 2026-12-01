@@ -304,6 +304,12 @@ public class Utilities {
                 dns = new JSONObject();
                 json.put("dns", dns);
             }
+            // A config that ships its own DNS servers (fakedns, DoH, split DNS...)
+            // knows how it wants DNS routed; don't override that below.
+            final boolean userDefinedDns = dns.has("servers")
+                    && !dns.isNull("servers")
+                    && dns.optJSONArray("servers") != null
+                    && dns.optJSONArray("servers").length() > 0;
             if (!dns.has("queryStrategy")) {
                 dns.put("queryStrategy", "UseIPv4");
             }
@@ -326,32 +332,71 @@ public class Utilities {
                 rules = new JSONArray();
                 routing.put("rules", rules);
             }
-            boolean hasDnsRule = false;
+            // DNS routing, modelled on v2rayNG. Never send port 53/853 or the
+            // public resolver IPs `direct`: on a filtered network every lookup
+            // then fails ("unknown host") while apps that connect to hardcoded
+            // IPs keep working.
+            //  1. Raw DNS from apps (UDP/TCP 53 on the tun inbound) is handed to
+            //     the core's DNS module through a `dns` outbound.
+            //  2. The DNS module's own upstream queries go out through `proxy`.
+            if (!dns.has("tag") || dns.isNull("tag")) {
+                dns.put("tag", "dns");
+            }
+            final String dnsTag = dns.optString("tag", "dns");
+
+            JSONArray outbounds = json.optJSONArray("outbounds");
+            if (outbounds == null) {
+                outbounds = new JSONArray();
+                json.put("outbounds", outbounds);
+            }
+            boolean hasDnsOutbound = false;
+            for (int i = 0; i < outbounds.length(); i++) {
+                JSONObject outbound = outbounds.optJSONObject(i);
+                if (outbound != null && "dns".equals(outbound.optString("protocol"))) {
+                    hasDnsOutbound = true;
+                    break;
+                }
+            }
+            if (!hasDnsOutbound) {
+                outbounds.put(new JSONObject()
+                        .put("tag", "dns-out")
+                        .put("protocol", "dns"));
+            }
+
+            boolean hasPortHijack = false;
+            boolean hasDnsModuleRule = false;
             for (int i = 0; i < rules.length(); i++) {
                 JSONObject rule = rules.optJSONObject(i);
                 if (rule == null) {
                     continue;
                 }
-                String port = String.valueOf(rule.opt("port"));
-                if ("direct".equals(rule.optString("outboundTag")) && port.contains("853")) {
-                    hasDnsRule = true;
-                    break;
+                if ("dns-out".equals(rule.optString("outboundTag"))) {
+                    hasPortHijack = true;
+                }
+                JSONArray inTags = rule.optJSONArray("inboundTag");
+                if (inTags != null) {
+                    for (int j = 0; j < inTags.length(); j++) {
+                        if (dnsTag.equals(inTags.optString(j))) {
+                            hasDnsModuleRule = true;
+                        }
+                    }
                 }
             }
-            if (!hasDnsRule) {
-                JSONArray newRules = new JSONArray();
+            JSONArray newRules = new JSONArray();
+            if (!hasPortHijack) {
                 newRules.put(new JSONObject()
                         .put("type", "field")
-                        .put("port", "53,853")
-                        .put("outboundTag", "direct"));
+                        .put("inboundTag", new JSONArray().put("tun"))
+                        .put("port", "53")
+                        .put("outboundTag", "dns-out"));
+            }
+            if (!hasDnsModuleRule) {
                 newRules.put(new JSONObject()
                         .put("type", "field")
-                        .put("ip", new JSONArray()
-                                .put("1.1.1.1")
-                                .put("1.0.0.1")
-                                .put("8.8.8.8")
-                                .put("8.8.4.4"))
-                        .put("outboundTag", "direct"));
+                        .put("inboundTag", new JSONArray().put(dnsTag))
+                        .put("outboundTag", "proxy"));
+            }
+            if (newRules.length() > 0) {
                 for (int i = 0; i < rules.length(); i++) {
                     newRules.put(rules.get(i));
                 }

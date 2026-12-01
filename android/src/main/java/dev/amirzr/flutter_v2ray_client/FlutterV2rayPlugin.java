@@ -155,6 +155,20 @@ public class FlutterV2rayPlugin implements FlutterPlugin, ActivityAware, PluginR
                 case "getCoreVersion":
                     result.success(V2rayController.getCoreVersion());
                     break;
+                case "getServiceState": {
+                    Context context = binding.getApplicationContext();
+                    boolean running = V2rayController.isServiceRunning(context);
+                    org.json.JSONObject lastStop = running ? null
+                            : dev.amirzr.flutter_v2ray_client.v2ray.core.V2rayCoreManager.readLastStop(context);
+                    java.util.HashMap<String, Object> state = new java.util.HashMap<>();
+                    state.put("running", running);
+                    state.put("stopReason", lastStop != null ? lastStop.optString("stopReason", "") : "");
+                    state.put("upload", lastStop != null ? lastStop.optLong("upload", 0L) : 0L);
+                    state.put("download", lastStop != null ? lastStop.optLong("download", 0L) : 0L);
+                    state.put("stoppedAt", lastStop != null ? lastStop.optLong("stoppedAt", 0L) : 0L);
+                    result.success(state);
+                    break;
+                }
                 case "requestPermission":
                     if (activity == null) {
                         result.error("NO_ACTIVITY", "Activity is not available for permission request", null);

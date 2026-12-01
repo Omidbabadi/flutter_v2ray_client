@@ -101,6 +101,9 @@ public class FlutterV2rayPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
         case "getCoreVersion":
             result(LibXrayBridge.shared.getCoreVersion())
 
+        case "getServiceState":
+            handleGetServiceState(result: result)
+
         case "getLogs":
             DispatchQueue.global(qos: .userInitiated).async {
                 let logs = V2rayLogManager.shared.getLogs()
@@ -465,6 +468,29 @@ public class FlutterV2rayPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
                 return
             }
             self.applyNEVPNStatus(connection.status)
+        }
+    }
+
+    /// Asks the system (not our cached state) whether the tunnel is up, so a
+    /// freshly launched app gets the real answer before the first status event.
+    private func handleGetServiceState(result: @escaping FlutterResult) {
+        NETunnelProviderManager.loadAllFromPreferences { [weak self] managers, _ in
+            DispatchQueue.main.async {
+                guard let self = self else {
+                    result(["running": false])
+                    return
+                }
+                let status = managers?.first?.connection.status
+                let tunnelUp = status == .connected || status == .connecting || status == .reasserting
+                let running = tunnelUp || (self.isProxyOnlyMode && self.currentState == "CONNECTED")
+                result([
+                    "running": running,
+                    "stopReason": running ? "" : self.stopReason,
+                    "upload": NSNumber(value: self.totalUpload),
+                    "download": NSNumber(value: self.totalDownload),
+                    "stoppedAt": 0,
+                ])
+            }
         }
     }
 

@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'flutter_v2ray_platform_interface.dart';
+import 'model/v2ray_service_state.dart' show V2RayServiceState;
 import 'model/v2ray_status.dart' show V2RayStatus;
 
 /// An implementation of [FlutterV2rayPlatform] that uses method channels.
@@ -105,6 +106,13 @@ class MethodChannelFlutterV2ray extends FlutterV2rayPlatform {
   @override
   Future<String> getCoreVersion() async {
     return await methodChannel.invokeMethod('getCoreVersion');
+  }
+
+  @override
+  Future<V2RayServiceState> getServiceState() async {
+    final result = await methodChannel.invokeMethod('getServiceState');
+    if (result is Map) return V2RayServiceState.fromMap(result);
+    return const V2RayServiceState(isRunning: false);
   }
 
   @override

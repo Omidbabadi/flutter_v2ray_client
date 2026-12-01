@@ -115,8 +115,21 @@ abstract class V2RayURL {
   };
 
   /// DNS configuration.
+  ///
+  /// Remote DoH, resolved through the proxy (the native layer routes the
+  /// `dns` tag to the proxy outbound, like v2rayNG). The DoH hostnames are
+  /// pinned in `hosts` so they never need a plain DNS lookup first.
   Map<String, dynamic> dns = {
-    'servers': ['8.8.8.8', '8.8.4.4']
+    'hosts': {
+      'cloudflare-dns.com': ['104.16.248.249', '104.16.249.249'],
+      'dns.google': ['8.8.8.8', '8.8.4.4'],
+    },
+    'servers': [
+      'https://cloudflare-dns.com/dns-query',
+      'https://dns.google/dns-query',
+    ],
+    'queryStrategy': 'UseIPv4',
+    'tag': 'dns',
   };
 
   /// Routing configuration.
@@ -161,6 +174,7 @@ abstract class V2RayURL {
     'realitySettings': null,
     'grpcSettings': null,
     'xhttpSettings': null,
+    'httpupgradeSettings': null,
     'dsSettings': null,
     'sockopt': null
   };
@@ -290,6 +304,12 @@ abstract class V2RayURL {
         'host': host ?? '',
         'mode': (mode == null || mode.isEmpty) ? 'auto' : mode,
         'extra': extraObject,
+      };
+      sni = host ?? '';
+    } else if (transport == 'httpupgrade') {
+      streamSetting['httpupgradeSettings'] = {
+        'path': (path == null || path.isEmpty) ? '/' : path,
+        'host': host ?? '',
       };
       sni = host ?? '';
     }
