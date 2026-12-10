@@ -10,6 +10,8 @@ import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.net.VpnService;
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -18,9 +20,14 @@ import androidx.core.app.ActivityCompat;
 
 import dev.amirzr.flutter_v2ray_client.v2ray.V2rayController;
 import dev.amirzr.flutter_v2ray_client.v2ray.V2rayReceiver;
+import dev.amirzr.flutter_v2ray_client.v2ray.core.V2rayCoreManager;
 import dev.amirzr.flutter_v2ray_client.v2ray.utils.AppConfigs;
 import dev.amirzr.flutter_v2ray_client.v2ray.utils.LogcatManager;
 
+import org.json.JSONObject;
+
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -35,19 +42,73 @@ import io.flutter.plugin.common.PluginRegistry;
 /**
  * FlutterV2rayPlugin
  */
-public class FlutterV2rayPlugin implements FlutterPlugin, ActivityAware, PluginRegistry.ActivityResultListener {
+public class FlutterV2rayPlugin implements
+        FlutterPlugin,
+        ActivityAware,
+        PluginRegistry.ActivityResultListener,
+        PluginRegistry.RequestPermissionsResultListener {
 
     private static final int REQUEST_CODE_VPN_PERMISSION = 24;
     private static final int REQUEST_CODE_POST_NOTIFICATIONS = 1;
     private final ExecutorService executor = Executors.newCachedThreadPool();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
 
     private MethodChannel vpnControlMethod;
     private EventChannel vpnStatusEvent;
     private EventChannel.EventSink vpnStatusSink;
     private Activity activity;
+    private ActivityPluginBinding activityBinding;
     private Context appContext;
     private BroadcastReceiver v2rayBroadCastReceiver;
+    private boolean isReceiverRegistered = false;
     private MethodChannel.Result pendingResult;
+
+    private void registerStatusReceiver() {
+        if (appContext == null || isReceiverRegistered) {
+            return;
+        }
+        if (v2rayBroadCastReceiver == null) {
+            v2rayBroadCastReceiver = new V2rayReceiver();
+        }
+        String packageName = appContext.getPackageName();
+        IntentFilter filter = new IntentFilter(packageName + ".V2RAY_CONNECTION_INFO");
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appContext.registerReceiver(v2rayBroadCastReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+            } else {
+                appContext.registerReceiver(v2rayBroadCastReceiver, filter);
+            }
+            isReceiverRegistered = true;
+        } catch (Exception e) {
+            Log.e("FlutterV2rayPlugin", "Failed to register broadcast receiver", e);
+        }
+    }
+
+    private void unregisterStatusReceiver() {
+        if (appContext != null && v2rayBroadCastReceiver != null && isReceiverRegistered) {
+            try {
+                appContext.unregisterReceiver(v2rayBroadCastReceiver);
+            } catch (IllegalArgumentException e) {
+                // Receiver was not registered, ignore
+            }
+        }
+        isReceiverRegistered = false;
+        v2rayBroadCastReceiver = null;
+    }
+
+    private void requestVpnPermission(@NonNull MethodChannel.Result result) {
+        if (activity == null) {
+            result.error("NO_ACTIVITY", "Activity is not available for permission request", null);
+            return;
+        }
+        final Intent request = VpnService.prepare(activity);
+        if (request != null) {
+            pendingResult = result;
+            activity.startActivityForResult(request, REQUEST_CODE_VPN_PERMISSION);
+        } else {
+            result.success(true);
+        }
+    }
 
     @SuppressLint("DiscouragedApi")
     @Override
@@ -61,50 +122,23 @@ public class FlutterV2rayPlugin implements FlutterPlugin, ActivityAware, PluginR
             public void onListen(Object arguments, EventChannel.EventSink events) {
                 vpnStatusSink = events;
                 V2rayReceiver.vpnStatusSink = vpnStatusSink;
-
-                // Register the BroadcastReceiver now that vpnStatusSink is available
-                if (v2rayBroadCastReceiver == null) {
-                    v2rayBroadCastReceiver = new V2rayReceiver();
-                }
-                // Use package-specific intent filter to isolate broadcasts per app
-                String packageName = appContext.getPackageName();
-                IntentFilter filter = new IntentFilter(packageName + ".V2RAY_CONNECTION_INFO");
-
-                // Use application context if activity is null (background service scenario)
-                Context contextToUse = activity != null ? activity : appContext;
-
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        contextToUse.registerReceiver(v2rayBroadCastReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-                    } else {
-                        contextToUse.registerReceiver(v2rayBroadCastReceiver, filter);
-                    }
-                } catch (Exception e) {
-                    Log.e("FlutterV2rayPlugin", "Failed to register broadcast receiver", e);
-                }
+                registerStatusReceiver();
             }
 
             @Override
             public void onCancel(Object arguments) {
-                if (vpnStatusSink != null)
+                if (vpnStatusSink != null) {
                     vpnStatusSink.endOfStream();
-
-                // Unregister the BroadcastReceiver when the stream is canceled
-                if (v2rayBroadCastReceiver != null) {
-                    Context contextToUse = activity != null ? activity : appContext;
-                    try {
-                        contextToUse.unregisterReceiver(v2rayBroadCastReceiver);
-                    } catch (IllegalArgumentException e) {
-                        // Receiver was not registered, ignore
-                    }
-                    v2rayBroadCastReceiver = null;
                 }
+                vpnStatusSink = null;
+                V2rayReceiver.vpnStatusSink = null;
+                unregisterStatusReceiver();
             }
         });
 
         vpnControlMethod.setMethodCallHandler((call, result) -> {
             switch (call.method) {
-                case "startV2Ray":
+                case "startV2Ray": {
                     AppConfigs.NOTIFICATION_DISCONNECT_BUTTON_NAME = call.argument("notificationDisconnectButtonName");
                     if (Boolean.TRUE.equals(call.argument("proxy_only"))) {
                         V2rayController.changeConnectionMode(AppConfigs.V2RAY_CONNECTION_MODES.PROXY_ONLY);
@@ -113,54 +147,75 @@ public class FlutterV2rayPlugin implements FlutterPlugin, ActivityAware, PluginR
                     }
                     Object limitArg = call.argument("traffic_limit_bytes");
                     long trafficLimitBytes = limitArg instanceof Number ? ((Number) limitArg).longValue() : 0L;
-                    V2rayController.StartV2ray(binding.getApplicationContext(), call.argument("remark"),
-                            call.argument("config"), call.argument("blocked_apps"), call.argument("bypass_subnets"),
+                    ArrayList<String> blockedApps = toStringArrayList(call.argument("blocked_apps"));
+                    ArrayList<String> allowedApps = toStringArrayList(call.argument("allowed_apps"));
+                    ArrayList<String> bypassSubnets = toStringArrayList(call.argument("bypass_subnets"));
+                    Boolean excludeSelfArg = call.argument("exclude_self");
+                    boolean excludeSelf = excludeSelfArg == null || excludeSelfArg;
+                    V2rayController.StartV2ray(
+                            appContext,
+                            call.argument("remark"),
+                            call.argument("config"),
+                            blockedApps,
+                            allowedApps,
+                            excludeSelf,
+                            bypassSubnets,
                             trafficLimitBytes);
                     result.success(null);
                     break;
+                }
                 case "stopV2Ray":
-                    V2rayController.StopV2ray(binding.getApplicationContext());
+                    V2rayController.StopV2ray(appContext);
                     result.success(null);
                     break;
-                case "initializeV2Ray":
+                case "initializeV2Ray": {
                     String iconResourceName = call.argument("notificationIconResourceName");
                     String iconResourceType = call.argument("notificationIconResourceType");
-                    V2rayController.init(binding.getApplicationContext(),
-                            binding.getApplicationContext().getResources().getIdentifier(iconResourceName,
-                                    iconResourceType, binding.getApplicationContext().getPackageName()),
-                            "Flutter V2ray");
+                    int iconResId = (iconResourceName != null && iconResourceType != null)
+                            ? appContext.getResources().getIdentifier(
+                                    iconResourceName, iconResourceType, appContext.getPackageName())
+                            : 0;
+                    V2rayController.init(appContext, iconResId, "Flutter V2ray");
                     result.success(null);
                     break;
-                case "getServerDelay":
+                }
+                case "getServerDelay": {
+                    final String configArg = call.argument("config");
+                    final String urlArg = call.argument("url");
                     executor.submit(() -> {
+                        long delay;
                         try {
-                            result.success(
-                                    V2rayController.getV2rayServerDelay(call.argument("config"), call.argument("url")));
+                            delay = V2rayController.getV2rayServerDelay(configArg, urlArg);
                         } catch (Exception e) {
-                            result.success(-1);
+                            delay = -1L;
                         }
+                        final long finalDelay = delay;
+                        mainHandler.post(() -> result.success(finalDelay));
                     });
                     break;
-                case "getConnectedServerDelay":
+                }
+                case "getConnectedServerDelay": {
+                    final String urlArg = call.argument("url");
                     executor.submit(() -> {
+                        long delay;
                         try {
-                            AppConfigs.DELAY_URL = call.argument("url");
-                            result.success(
-                                    V2rayController.getConnectedV2rayServerDelay(binding.getApplicationContext()));
+                            AppConfigs.DELAY_URL = urlArg;
+                            delay = V2rayController.getConnectedV2rayServerDelay(appContext, urlArg);
                         } catch (Exception e) {
-                            result.success(-1);
+                            delay = -1L;
                         }
+                        final long finalDelay = delay;
+                        mainHandler.post(() -> result.success(finalDelay));
                     });
                     break;
+                }
                 case "getCoreVersion":
                     result.success(V2rayController.getCoreVersion());
                     break;
                 case "getServiceState": {
-                    Context context = binding.getApplicationContext();
-                    boolean running = V2rayController.isServiceRunning(context);
-                    org.json.JSONObject lastStop = running ? null
-                            : dev.amirzr.flutter_v2ray_client.v2ray.core.V2rayCoreManager.readLastStop(context);
-                    java.util.HashMap<String, Object> state = new java.util.HashMap<>();
+                    boolean running = V2rayController.isServiceRunning(appContext);
+                    JSONObject lastStop = running ? null : V2rayCoreManager.readLastStop(appContext);
+                    HashMap<String, Object> state = new HashMap<>();
                     state.put("running", running);
                     state.put("stopReason", lastStop != null ? lastStop.optString("stopReason", "") : "");
                     state.put("upload", lastStop != null ? lastStop.optLong("upload", 0L) : 0L);
@@ -174,39 +229,31 @@ public class FlutterV2rayPlugin implements FlutterPlugin, ActivityAware, PluginR
                         result.error("NO_ACTIVITY", "Activity is not available for permission request", null);
                         return;
                     }
-
-                    // Prevent concurrent permission requests which can lead to a null pendingResult when the
-                    // activity result returns after a lifecycle change or a second request
                     if (pendingResult != null) {
                         result.error("ALREADY_ACTIVE", "A permission request is already running", null);
                         return;
                     }
-
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        if (ActivityCompat.checkSelfPermission(activity,
-                                Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                            ActivityCompat.requestPermissions(activity,
-                                    new String[] { Manifest.permission.POST_NOTIFICATIONS },
-                                    REQUEST_CODE_POST_NOTIFICATIONS);
-                        }
-                    }
-                    final Intent request = VpnService.prepare(activity);
-                    if (request != null) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                            && ActivityCompat.checkSelfPermission(activity,
+                                    Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                         pendingResult = result;
-                        activity.startActivityForResult(request, REQUEST_CODE_VPN_PERMISSION);
-                    } else {
-                        result.success(true);
+                        ActivityCompat.requestPermissions(activity,
+                                new String[] { Manifest.permission.POST_NOTIFICATIONS },
+                                REQUEST_CODE_POST_NOTIFICATIONS);
+                        return;
                     }
+                    requestVpnPermission(result);
                     break;
                 case "getLogs":
                     executor.submit(() -> {
                         try {
-                            String packageName = binding.getApplicationContext().getPackageName();
+                            String packageName = appContext.getPackageName();
                             List<String> logs = LogcatManager.getInstance().getLogs(packageName);
-                            result.success(logs);
+                            mainHandler.post(() -> result.success(logs));
                         } catch (Exception e) {
                             Log.e("FlutterV2rayPlugin", "Failed to get logs", e);
-                            result.error("LOG_ERROR", "Failed to retrieve logs: " + e.getMessage(), null);
+                            final String msg = "Failed to retrieve logs: " + e.getMessage();
+                            mainHandler.post(() -> result.error("LOG_ERROR", msg, null));
                         }
                     });
                     break;
@@ -214,112 +261,121 @@ public class FlutterV2rayPlugin implements FlutterPlugin, ActivityAware, PluginR
                     executor.submit(() -> {
                         try {
                             boolean success = LogcatManager.getInstance().clearLogs();
-                            result.success(success);
+                            mainHandler.post(() -> result.success(success));
                         } catch (Exception e) {
                             Log.e("FlutterV2rayPlugin", "Failed to clear logs", e);
-                            result.error("LOG_ERROR", "Failed to clear logs: " + e.getMessage(), null);
+                            final String msg = "Failed to clear logs: " + e.getMessage();
+                            mainHandler.post(() -> result.error("LOG_ERROR", msg, null));
                         }
                     });
                     break;
                 default:
+                    result.notImplemented();
                     break;
             }
         });
     }
 
+    @Nullable
+    private static ArrayList<String> toStringArrayList(@Nullable Object raw) {
+        if (!(raw instanceof List)) {
+            return null;
+        }
+        List<?> list = (List<?>) raw;
+        ArrayList<String> copy = new ArrayList<>(list.size());
+        for (Object item : list) {
+            if (item != null) {
+                copy.add(item.toString());
+            }
+        }
+        return copy;
+    }
+
     @Override
     public void onDetachedFromEngine(@NonNull FlutterPluginBinding binding) {
-        if (v2rayBroadCastReceiver != null) {
-            Context contextToUse = activity != null ? activity : appContext;
-            try {
-                contextToUse.unregisterReceiver(v2rayBroadCastReceiver);
-            } catch (IllegalArgumentException e) {
-                // Receiver was not registered, ignore
-            }
-            v2rayBroadCastReceiver = null;
+        unregisterStatusReceiver();
+        vpnStatusSink = null;
+        V2rayReceiver.vpnStatusSink = null;
+        if (vpnControlMethod != null) {
+            vpnControlMethod.setMethodCallHandler(null);
         }
-        vpnControlMethod.setMethodCallHandler(null);
-        vpnStatusEvent.setStreamHandler(null);
+        if (vpnStatusEvent != null) {
+            vpnStatusEvent.setStreamHandler(null);
+        }
         executor.shutdown();
     }
 
     @Override
     public void onAttachedToActivity(@NonNull ActivityPluginBinding binding) {
+        activityBinding = binding;
         activity = binding.getActivity();
         binding.addActivityResultListener(this);
-        // Register the receiver if vpnStatusSink is already set
-        if (vpnStatusSink != null) {
-            V2rayReceiver.vpnStatusSink = vpnStatusSink;
-            if (v2rayBroadCastReceiver == null) {
-                v2rayBroadCastReceiver = new V2rayReceiver();
-            }
-            // Use package-specific intent filter to isolate broadcasts per app
-            String packageName = appContext.getPackageName();
-            IntentFilter filter = new IntentFilter(packageName + ".V2RAY_CONNECTION_INFO");
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    activity.registerReceiver(v2rayBroadCastReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-                } else {
-                    activity.registerReceiver(v2rayBroadCastReceiver, filter);
-                }
-            } catch (Exception e) {
-                Log.e("FlutterV2rayPlugin", "Failed to register broadcast receiver in onAttachedToActivity", e);
-            }
-        }
+        binding.addRequestPermissionsResultListener(this);
     }
 
     @Override
     public void onDetachedFromActivityForConfigChanges() {
-        // No additional cleanup required
+        if (activityBinding != null) {
+            activityBinding.removeActivityResultListener(this);
+            activityBinding.removeRequestPermissionsResultListener(this);
+            activityBinding = null;
+        }
+        activity = null;
     }
 
     @Override
     public void onReattachedToActivityForConfigChanges(@NonNull ActivityPluginBinding binding) {
+        activityBinding = binding;
         activity = binding.getActivity();
         binding.addActivityResultListener(this);
-
-        // Re-register the receiver if vpnStatusSink is already set
-        if (vpnStatusSink != null) {
-            V2rayReceiver.vpnStatusSink = vpnStatusSink;
-            if (v2rayBroadCastReceiver == null) {
-                v2rayBroadCastReceiver = new V2rayReceiver();
-            }
-            // Use package-specific intent filter to isolate broadcasts per app
-            String packageName = appContext.getPackageName();
-            IntentFilter filter = new IntentFilter(packageName + ".V2RAY_CONNECTION_INFO");
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    activity.registerReceiver(v2rayBroadCastReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
-                } else {
-                    activity.registerReceiver(v2rayBroadCastReceiver, filter);
-                }
-            } catch (Exception e) {
-                Log.e("FlutterV2rayPlugin", "Failed to register broadcast receiver in onReattachedToActivityForConfigChanges", e);
-            }
-        }
+        binding.addRequestPermissionsResultListener(this);
     }
 
     @Override
     public void onDetachedFromActivity() {
-        // Clear activity and fail any pending permission result to avoid NPEs
+        if (activityBinding != null) {
+            activityBinding.removeActivityResultListener(this);
+            activityBinding.removeRequestPermissionsResultListener(this);
+            activityBinding = null;
+        }
         activity = null;
         if (pendingResult != null) {
-            pendingResult.error("ACTIVITY_DETACHED", "Activity detached before receiving VPN permission result", null);
+            MethodChannel.Result result = pendingResult;
             pendingResult = null;
+            result.error("ACTIVITY_DETACHED", "Activity detached before receiving VPN permission result", null);
         }
+    }
+
+    @Override
+    public boolean onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+        if (requestCode != REQUEST_CODE_POST_NOTIFICATIONS) {
+            return false;
+        }
+        MethodChannel.Result result = pendingResult;
+        pendingResult = null;
+        if (result == null) {
+            return true;
+        }
+        if (activity == null) {
+            result.error("ACTIVITY_DETACHED", "Activity detached before requesting VPN permission", null);
+            return true;
+        }
+        // Proceed to VPN permission regardless of notification permission grant/denial.
+        requestVpnPermission(result);
+        return true;
     }
 
     @Override
     public boolean onActivityResult(int requestCode, int resultCode, @Nullable Intent data) {
         if (requestCode != REQUEST_CODE_VPN_PERMISSION) {
-            return false; // Not handled by this plugin
+            return false;
         }
 
         MethodChannel.Result result = pendingResult;
         pendingResult = null;
 
         if (result == null) {
-            return false; // Nothing to report (possibly after lifecycle change)
+            return false;
         }
 
         result.success(resultCode == Activity.RESULT_OK);

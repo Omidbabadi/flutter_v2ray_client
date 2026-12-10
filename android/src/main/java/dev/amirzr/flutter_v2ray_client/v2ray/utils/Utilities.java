@@ -1,6 +1,7 @@
 package dev.amirzr.flutter_v2ray_client.v2ray.utils;
 
 import android.content.Context;
+import android.content.res.AssetFileDescriptor;
 import android.util.Log;
 
 import dev.amirzr.flutter_v2ray_client.v2ray.core.V2rayCoreManager;
@@ -14,12 +15,25 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 public class Utilities {
 
+    private static final int COPY_BUFFER_SIZE = 65536; // 64 KB
+    private static final Set<String> GEO_ASSET_FILES = new HashSet<>(
+            Arrays.asList("geoip.dat", "geosite.dat"));
+    private static final Set<String> IGNORED_OUTBOUND_TAGS = new HashSet<>(
+            Arrays.asList("direct", "blackhole", "dns-out", "dns", "metrics_out", "api"));
+    private static final ExecutorService ASSET_COPY_EXECUTOR = Executors.newSingleThreadExecutor();
+
     public static void CopyFiles(InputStream src, File dst) throws IOException {
         try (OutputStream out = new FileOutputStream(dst)) {
-            byte[] buf = new byte[1024];
+            byte[] buf = new byte[COPY_BUFFER_SIZE];
             int len;
             while ((len = src.read(buf)) > 0) {
                 out.write(buf, 0, len);
@@ -30,29 +44,73 @@ public class Utilities {
     public static String getUserAssetsPath(Context context) {
         File extDir = context.getExternalFilesDir("assets");
         if (extDir == null) {
-            return "";
-        }
-        if (!extDir.exists()) {
             return context.getDir("assets", 0).getAbsolutePath();
-        } else {
-            return extDir.getAbsolutePath();
         }
+        if (!extDir.exists() && !extDir.mkdirs()) {
+            return context.getDir("assets", 0).getAbsolutePath();
+        }
+        return extDir.getAbsolutePath();
     }
 
     public static void copyAssets(final Context context) {
+        if (context == null) {
+            return;
+        }
+        final Context appContext = context.getApplicationContext();
+        ASSET_COPY_EXECUTOR.execute(() -> copyAssetsSync(appContext));
+    }
+
+    private static void copyAssetsSync(final Context context) {
         String extFolder = getUserAssetsPath(context);
+        if (extFolder == null || extFolder.isEmpty()) {
+            return;
+        }
+        File outDir = new File(extFolder);
+        if (!outDir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            outDir.mkdirs();
+        }
         try {
-            String geo = "geosite.dat,geoip.dat";
-            for (String assets_obj : context.getAssets().list("")) {
-                if (geo.contains(assets_obj)) {
-                    CopyFiles(context.getAssets().open(assets_obj), new File(extFolder, assets_obj));
+            String[] assetList = context.getAssets().list("");
+            if (assetList == null) {
+                return;
+            }
+            for (String assetName : assetList) {
+                if (!GEO_ASSET_FILES.contains(assetName)) {
+                    continue;
+                }
+                File dst = new File(outDir, assetName);
+                long expectedSize = -1L;
+                try (AssetFileDescriptor afd = context.getAssets().openFd(assetName)) {
+                    expectedSize = afd.getLength();
+                } catch (IOException ignored) {
+                    // Asset may be compressed inside the APK; fall back to stream check below.
+                }
+                if (expectedSize > 0 && dst.exists() && dst.length() == expectedSize) {
+                    continue;
+                }
+                try (InputStream in = context.getAssets().open(assetName)) {
+                    if (expectedSize <= 0) {
+                        long available = in.available();
+                        if (available > 0 && dst.exists() && dst.length() == available) {
+                            continue;
+                        }
+                    }
+                    File tmp = new File(outDir, assetName + ".tmp");
+                    CopyFiles(in, tmp);
+                    if (!tmp.renameTo(dst)) {
+                        try (InputStream retryIn = context.getAssets().open(assetName)) {
+                            CopyFiles(retryIn, dst);
+                        }
+                        //noinspection ResultOfMethodCallIgnored
+                        tmp.delete();
+                    }
                 }
             }
         } catch (Exception e) {
             Log.e("Utilities", "copyAssets failed=>", e);
         }
     }
-
 
     public static String convertIntToTwoDigit(int value) {
         if (value < 10) return "0" + value;
@@ -62,7 +120,7 @@ public class Utilities {
     /**
      * Sanitize JSON for current Xray core before load/measure:
      * - strip removed {@code allowInsecure}
-     * - migrate freedom {@code settings.domainStrategy} → {@code streamSettings.sockopt.domainStrategy}
+     * - migrate freedom {@code settings.domainStrategy} -> {@code streamSettings.sockopt.domainStrategy}
      */
     public static String stripRemovedTlsOptions(String config) {
         if (config == null || config.isEmpty()) {
@@ -147,10 +205,26 @@ public class Utilities {
         }
     }
 
-    public static V2rayConfig parseV2rayJsonFile(final String remark, String config, final ArrayList<String> blockedApplication, final ArrayList<String> bypass_subnets) {
+    public static V2rayConfig parseV2rayJsonFile(
+            final String remark,
+            String config,
+            final ArrayList<String> blockedApplication,
+            final ArrayList<String> bypass_subnets) {
+        return parseV2rayJsonFile(remark, config, blockedApplication, null, true, bypass_subnets);
+    }
+
+    public static V2rayConfig parseV2rayJsonFile(
+            final String remark,
+            String config,
+            final ArrayList<String> blockedApplication,
+            final ArrayList<String> allowedApplications,
+            final boolean excludeSelf,
+            final ArrayList<String> bypass_subnets) {
         final V2rayConfig v2rayConfig = new V2rayConfig();
-        v2rayConfig.REMARK = remark;
+        v2rayConfig.REMARK = remark != null ? remark : "";
         v2rayConfig.BLOCKED_APPS = blockedApplication;
+        v2rayConfig.ALLOWED_APPS = allowedApplications;
+        v2rayConfig.EXCLUDE_SELF = excludeSelf;
         v2rayConfig.BYPASS_SUBNETS = bypass_subnets;
         v2rayConfig.APPLICATION_ICON = AppConfigs.APPLICATION_ICON;
         v2rayConfig.APPLICATION_NAME = AppConfigs.APPLICATION_NAME;
@@ -158,47 +232,27 @@ public class Utilities {
         config = stripRemovedTlsOptions(config);
         try {
             JSONObject config_json = new JSONObject(config);
-            try {
-                JSONArray inbounds = config_json.getJSONArray("inbounds");
+            JSONArray inbounds = config_json.optJSONArray("inbounds");
+            if (inbounds != null) {
                 for (int i = 0; i < inbounds.length(); i++) {
-                    try {
-                        if (inbounds.getJSONObject(i).getString("protocol").equals("socks")) {
-                            v2rayConfig.LOCAL_SOCKS5_PORT = inbounds.getJSONObject(i).getInt("port");
-                        }
-                    } catch (Exception e) {
-                        //ignore
+                    JSONObject inbound = inbounds.optJSONObject(i);
+                    if (inbound == null) {
+                        continue;
                     }
-                    try {
-                        if (inbounds.getJSONObject(i).getString("protocol").equals("http")) {
-                            v2rayConfig.LOCAL_HTTP_PORT = inbounds.getJSONObject(i).getInt("port");
-                        }
-                    } catch (Exception e) {
-                        //ignore
+                    String proto = inbound.optString("protocol", "");
+                    if ("socks".equals(proto) && inbound.has("port")) {
+                        v2rayConfig.LOCAL_SOCKS5_PORT = inbound.optInt("port", v2rayConfig.LOCAL_SOCKS5_PORT);
+                    } else if ("http".equals(proto) && inbound.has("port")) {
+                        v2rayConfig.LOCAL_HTTP_PORT = inbound.optInt("port", v2rayConfig.LOCAL_HTTP_PORT);
                     }
                 }
-            } catch (Exception e) {
-                Log.w(V2rayCoreManager.class.getSimpleName(), "startCore warn => can`t find inbound port of socks5 or http.");
-                return null;
+            } else {
+                Log.w(V2rayCoreManager.class.getSimpleName(),
+                        "parseV2rayJsonFile warn => no inbounds array found; continuing.");
             }
-            try {
-                v2rayConfig.CONNECTED_V2RAY_SERVER_ADDRESS = config_json.getJSONArray("outbounds")
-                        .getJSONObject(0).getJSONObject("settings")
-                        .getJSONArray("vnext").getJSONObject(0)
-                        .getString("address");
-                v2rayConfig.CONNECTED_V2RAY_SERVER_PORT = config_json.getJSONArray("outbounds")
-                        .getJSONObject(0).getJSONObject("settings")
-                        .getJSONArray("vnext").getJSONObject(0)
-                        .getString("port");
-            } catch (Exception e) {
-                v2rayConfig.CONNECTED_V2RAY_SERVER_ADDRESS = config_json.getJSONArray("outbounds")
-                        .getJSONObject(0).getJSONObject("settings")
-                        .getJSONArray("servers").getJSONObject(0)
-                        .getString("address");
-                v2rayConfig.CONNECTED_V2RAY_SERVER_PORT = config_json.getJSONArray("outbounds")
-                        .getJSONObject(0).getJSONObject("settings")
-                        .getJSONArray("servers").getJSONObject(0)
-                        .getString("port");
-            }
+
+            extractServerAddressAndPort(config_json, v2rayConfig);
+
             try {
                 if (config_json.has("policy")) {
                     config_json.remove("policy");
@@ -207,7 +261,7 @@ public class Utilities {
                     config_json.remove("stats");
                 }
             } catch (Exception ignore_error) {
-                //ignore
+                // ignore
             }
             if (AppConfigs.ENABLE_TRAFFIC_AND_SPEED_STATICS) {
                 try {
@@ -228,16 +282,87 @@ public class Utilities {
                     config = config_json.toString();
                     v2rayConfig.ENABLE_TRAFFIC_STATICS = true;
                 } catch (Exception e) {
-                    //ignore
+                    // ignore
                 }
             }
         } catch (Exception e) {
             Log.e(Utilities.class.getName(), "parseV2rayJsonFile failed => ", e);
-            //ignore
             return null;
         }
         v2rayConfig.V2RAY_FULL_JSON_CONFIG = config;
         return v2rayConfig;
+    }
+
+    private static void extractServerAddressAndPort(JSONObject configJson, V2rayConfig target) {
+        try {
+            JSONArray outbounds = configJson.optJSONArray("outbounds");
+            if (outbounds == null || outbounds.length() == 0) {
+                return;
+            }
+            JSONObject firstOutbound = outbounds.optJSONObject(0);
+            if (firstOutbound == null) {
+                return;
+            }
+            JSONObject settings = firstOutbound.optJSONObject("settings");
+            if (settings == null) {
+                return;
+            }
+
+            JSONObject endpoint = null;
+            JSONArray vnext = settings.optJSONArray("vnext");
+            if (vnext != null && vnext.length() > 0) {
+                endpoint = vnext.optJSONObject(0);
+            }
+            if (endpoint == null) {
+                JSONArray servers = settings.optJSONArray("servers");
+                if (servers != null && servers.length() > 0) {
+                    endpoint = servers.optJSONObject(0);
+                }
+            }
+            if (endpoint == null && settings.has("address")) {
+                // Hysteria / Hysteria2 and other protocols with direct address/port on settings
+                endpoint = settings;
+            }
+            if (endpoint != null) {
+                String addr = endpoint.optString("address", "");
+                if (!addr.isEmpty()) {
+                    target.CONNECTED_V2RAY_SERVER_ADDRESS = addr;
+                }
+                if (endpoint.has("port") && !endpoint.isNull("port")) {
+                    target.CONNECTED_V2RAY_SERVER_PORT = String.valueOf(endpoint.opt("port"));
+                }
+            }
+        } catch (Exception e) {
+            Log.w(Utilities.class.getName(),
+                    "Could not extract server address/port from outbound[0], continuing", e);
+        }
+    }
+
+    /**
+     * Returns the tag of the primary proxied outbound, falling back to {@code "proxy"}.
+     */
+    public static String extractPrimaryOutboundTag(JSONObject root) {
+        if (root == null) {
+            return "proxy";
+        }
+        JSONArray outbounds = root.optJSONArray("outbounds");
+        if (outbounds != null) {
+            for (int i = 0; i < outbounds.length(); i++) {
+                JSONObject outbound = outbounds.optJSONObject(i);
+                if (outbound == null) {
+                    continue;
+                }
+                String proto = outbound.optString("protocol", "").toLowerCase(Locale.US);
+                String tag = outbound.optString("tag", "");
+                if ("dns".equals(proto) || "blackhole".equals(proto) || "freedom".equals(proto)) {
+                    continue;
+                }
+                if (!tag.isEmpty() && !IGNORED_OUTBOUND_TAGS.contains(tag.toLowerCase(Locale.US))) {
+                    return tag;
+                }
+            }
+        }
+        return "proxy";
     }
 
     /**
@@ -256,10 +381,17 @@ public class Utilities {
                 json.put("inbounds", inbounds);
             }
             boolean hasTun = false;
+            String tunTag = "tun";
             for (int i = 0; i < inbounds.length(); i++) {
                 JSONObject inbound = inbounds.optJSONObject(i);
                 if (inbound != null && "tun".equalsIgnoreCase(inbound.optString("protocol", ""))) {
                     hasTun = true;
+                    String existingTag = inbound.optString("tag", "");
+                    if (!existingTag.isEmpty()) {
+                        tunTag = existingTag;
+                    } else {
+                        inbound.put("tag", tunTag);
+                    }
                     JSONObject settings = inbound.optJSONObject("settings");
                     if (settings == null) {
                         settings = new JSONObject();
@@ -283,7 +415,7 @@ public class Utilities {
             }
             if (!hasTun) {
                 JSONObject tunInbound = new JSONObject();
-                tunInbound.put("tag", "tun");
+                tunInbound.put("tag", tunTag);
                 tunInbound.put("protocol", "tun");
                 tunInbound.put("settings", new JSONObject()
                         .put("name", "xray0")
@@ -305,15 +437,15 @@ public class Utilities {
                 json.put("dns", dns);
             }
             // A config that ships its own DNS servers (fakedns, DoH, split DNS...)
-            // knows how it wants DNS routed; don't override that below.
+            // keeps its own servers and queryStrategy instead of being overwritten.
             final boolean userDefinedDns = dns.has("servers")
                     && !dns.isNull("servers")
                     && dns.optJSONArray("servers") != null
                     && dns.optJSONArray("servers").length() > 0;
-            if (!dns.has("queryStrategy")) {
-                dns.put("queryStrategy", "UseIPv4");
-            }
-            if (!dns.has("servers") || dns.isNull("servers")) {
+            if (!userDefinedDns) {
+                if (!dns.has("queryStrategy") || dns.isNull("queryStrategy")) {
+                    dns.put("queryStrategy", "UseIPv4");
+                }
                 dns.put("servers", new JSONArray()
                         .put("1.1.1.1")
                         .put("8.8.8.8"));
@@ -338,8 +470,8 @@ public class Utilities {
             // IPs keep working.
             //  1. Raw DNS from apps (UDP/TCP 53 on the tun inbound) is handed to
             //     the core's DNS module through a `dns` outbound.
-            //  2. The DNS module's own upstream queries go out through `proxy`.
-            if (!dns.has("tag") || dns.isNull("tag")) {
+            //  2. The DNS module's own upstream queries go out through the primary proxy outbound.
+            if (!dns.has("tag") || dns.isNull("tag") || dns.optString("tag", "").isEmpty()) {
                 dns.put("tag", "dns");
             }
             final String dnsTag = dns.optString("tag", "dns");
@@ -349,19 +481,26 @@ public class Utilities {
                 outbounds = new JSONArray();
                 json.put("outbounds", outbounds);
             }
+            String dnsOutboundTag = "dns-out";
             boolean hasDnsOutbound = false;
             for (int i = 0; i < outbounds.length(); i++) {
                 JSONObject outbound = outbounds.optJSONObject(i);
                 if (outbound != null && "dns".equals(outbound.optString("protocol"))) {
                     hasDnsOutbound = true;
+                    String existingDnsOutTag = outbound.optString("tag", "");
+                    if (!existingDnsOutTag.isEmpty()) {
+                        dnsOutboundTag = existingDnsOutTag;
+                    }
                     break;
                 }
             }
             if (!hasDnsOutbound) {
                 outbounds.put(new JSONObject()
-                        .put("tag", "dns-out")
+                        .put("tag", dnsOutboundTag)
                         .put("protocol", "dns"));
             }
+
+            final String primaryOutboundTag = extractPrimaryOutboundTag(json);
 
             boolean hasPortHijack = false;
             boolean hasDnsModuleRule = false;
@@ -370,7 +509,7 @@ public class Utilities {
                 if (rule == null) {
                     continue;
                 }
-                if ("dns-out".equals(rule.optString("outboundTag"))) {
+                if (dnsOutboundTag.equals(rule.optString("outboundTag"))) {
                     hasPortHijack = true;
                 }
                 JSONArray inTags = rule.optJSONArray("inboundTag");
@@ -386,15 +525,15 @@ public class Utilities {
             if (!hasPortHijack) {
                 newRules.put(new JSONObject()
                         .put("type", "field")
-                        .put("inboundTag", new JSONArray().put("tun"))
+                        .put("inboundTag", new JSONArray().put(tunTag))
                         .put("port", "53")
-                        .put("outboundTag", "dns-out"));
+                        .put("outboundTag", dnsOutboundTag));
             }
             if (!hasDnsModuleRule) {
                 newRules.put(new JSONObject()
                         .put("type", "field")
                         .put("inboundTag", new JSONArray().put(dnsTag))
-                        .put("outboundTag", "proxy"));
+                        .put("outboundTag", primaryOutboundTag));
             }
             if (newRules.length() > 0) {
                 for (int i = 0; i < rules.length(); i++) {
@@ -409,6 +548,4 @@ public class Utilities {
             return config;
         }
     }
-
-
 }

@@ -1,0 +1,3 @@
+-keep class dev.amirzr.flutter_v2ray_client.** { *; }
+-keep class libv2ray.** { *; }
+-keep class go.** { *; }

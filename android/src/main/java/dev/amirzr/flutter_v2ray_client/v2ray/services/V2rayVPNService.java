@@ -39,9 +39,21 @@ public class V2rayVPNService extends VpnService implements V2rayServicesListener
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        V2rayConfig incomingConfig = null;
+        if (intent != null) {
+            try {
+                incomingConfig = (V2rayConfig) intent.getSerializableExtra("V2RAY_CONFIG");
+            } catch (Exception ignored) {
+            }
+        }
+        // Always enter foreground immediately so Android 8+/14+ never throws
+        // ForegroundServiceDidNotStartInTimeException, even if POST_NOTIFICATIONS is denied.
+        V2rayCoreManager.getInstance().startForegroundImmediately(
+                this, incomingConfig != null ? incomingConfig : v2rayConfig);
+
         if (intent == null) {
             Log.w("V2rayVPNService", "onStartCommand called with null intent, stopping service");
-            this.onDestroy();
+            stopAllProcess();
             return START_NOT_STICKY;
         }
 
@@ -50,25 +62,26 @@ public class V2rayVPNService extends VpnService implements V2rayServicesListener
 
         if (startCommand == null) {
             Log.w("V2rayVPNService", "No command found in intent, stopping service");
-            this.onDestroy();
+            stopAllProcess();
             return START_NOT_STICKY;
         }
 
         if (startCommand.equals(AppConfigs.V2RAY_SERVICE_COMMANDS.START_SERVICE)) {
-            v2rayConfig = (V2rayConfig) intent.getSerializableExtra("V2RAY_CONFIG");
+            v2rayConfig = incomingConfig;
             if (v2rayConfig == null) {
                 Log.w("V2rayVPNService", "V2RAY_CONFIG is null, cannot start service");
-                this.onDestroy();
+                stopAllProcess();
                 return START_NOT_STICKY;
             }
+            V2rayCoreManager.getInstance().attachListener(this);
             if (V2rayCoreManager.getInstance().isV2rayCoreRunning()) {
-                V2rayCoreManager.getInstance().stopCore();
+                V2rayCoreManager.getInstance().stopCore(true);
             }
 
             // 1) Establish VpnService TUN first (v2rayNG order).
             if (!establishVpnInterface()) {
                 Log.e("V2rayVPNService", "Failed to establish VPN interface");
-                this.onDestroy();
+                stopAllProcess();
                 return START_NOT_STICKY;
             }
 
@@ -80,26 +93,29 @@ public class V2rayVPNService extends VpnService implements V2rayServicesListener
                 Log.i("V2rayVPNService", "Starting core with native tunFd=" + tunFd);
                 if (!V2rayCoreManager.getInstance().startCore(v2rayConfig, tunFd)) {
                     Log.e("V2rayVPNService", "Failed to start v2ray core with tunFd");
-                    this.onDestroy();
+                    stopAllProcess();
                     return START_NOT_STICKY;
                 }
                 Log.i("V2rayVPNService", "onStartCommand success => native TUN core started.");
             } catch (Exception e) {
                 Log.e("V2rayVPNService", "Failed to start native TUN core", e);
-                this.onDestroy();
+                stopAllProcess();
                 return START_NOT_STICKY;
             }
         } else if (startCommand.equals(AppConfigs.V2RAY_SERVICE_COMMANDS.STOP_SERVICE)) {
-            V2rayCoreManager.getInstance().stopCore();
+            V2rayCoreManager.getInstance().stopCore(false);
             AppConfigs.V2RAY_CONFIG = null;
+            stopAllProcess();
+            return START_NOT_STICKY;
         } else if (startCommand.equals(AppConfigs.V2RAY_SERVICE_COMMANDS.MEASURE_DELAY)) {
+            final String delayUrl = intent.getStringExtra("DELAY_URL");
             new Thread(() -> {
                 try {
                     String packageName = getPackageName();
                     Intent sendB = new Intent(packageName + ".CONNECTED_V2RAY_SERVER_DELAY");
                     sendB.setPackage(packageName);
                     sendB.putExtra("DELAY",
-                            String.valueOf(V2rayCoreManager.getInstance().getConnectedV2rayServerDelay()));
+                            String.valueOf(V2rayCoreManager.getInstance().getConnectedV2rayServerDelay(delayUrl)));
                     sendBroadcast(sendB);
                 } catch (Exception e) {
                     Log.w("V2rayVPNService", "Failed to send delay broadcast", e);
@@ -107,7 +123,7 @@ public class V2rayVPNService extends VpnService implements V2rayServicesListener
             }, "MEASURE_CONNECTED_V2RAY_SERVER_DELAY").start();
         } else {
             Log.w("V2rayVPNService", "Unknown command received, stopping service");
-            this.onDestroy();
+            stopAllProcess();
             return START_NOT_STICKY;
         }
         return START_STICKY;
@@ -121,7 +137,8 @@ public class V2rayVPNService extends VpnService implements V2rayServicesListener
         }
 
         Builder builder = new Builder();
-        builder.setSession(v2rayConfig.REMARK != null ? v2rayConfig.REMARK : "V2ray");
+        builder.setSession(v2rayConfig.REMARK != null && !v2rayConfig.REMARK.isEmpty()
+                ? v2rayConfig.REMARK : "V2ray");
         builder.setMtu(VPN_MTU);
         builder.addAddress("26.26.26.1", 30);
 
@@ -147,17 +164,42 @@ public class V2rayVPNService extends VpnService implements V2rayServicesListener
             }
         }
 
-        // Keep this process outside the VPN so outbound sockets don't loop.
-        try {
-            builder.addDisallowedApplication(getPackageName());
-        } catch (Exception e) {
-            Log.w("V2rayVPNService", "Failed to exclude self from VPN", e);
-        }
-        if (v2rayConfig.BLOCKED_APPS != null) {
-            for (String app : v2rayConfig.BLOCKED_APPS) {
+        // Per-app routing: VpnService.Builder forbids calling both addAllowedApplication
+        // and addDisallowedApplication on the same Builder.
+        final String selfPackage = getPackageName();
+        if (v2rayConfig.ALLOWED_APPS != null && !v2rayConfig.ALLOWED_APPS.isEmpty()) {
+            for (String app : v2rayConfig.ALLOWED_APPS) {
+                if (app == null || app.isEmpty()) {
+                    continue;
+                }
+                if (v2rayConfig.EXCLUDE_SELF && selfPackage.equals(app)) {
+                    continue;
+                }
                 try {
-                    builder.addDisallowedApplication(app);
-                } catch (Exception ignored) {
+                    builder.addAllowedApplication(app);
+                } catch (Exception e) {
+                    Log.w("V2rayVPNService", "Failed to add allowed application: " + app, e);
+                }
+            }
+        } else {
+            // Keep this process outside the VPN by default; when EXCLUDE_SELF is false,
+            // Xray's own outbound sockets are still protected via Libv2ray.useProtector -> protect(fd).
+            if (v2rayConfig.EXCLUDE_SELF) {
+                try {
+                    builder.addDisallowedApplication(selfPackage);
+                } catch (Exception e) {
+                    Log.w("V2rayVPNService", "Failed to exclude self from VPN", e);
+                }
+            }
+            if (v2rayConfig.BLOCKED_APPS != null) {
+                for (String app : v2rayConfig.BLOCKED_APPS) {
+                    if (app == null || app.isEmpty()) {
+                        continue;
+                    }
+                    try {
+                        builder.addDisallowedApplication(app);
+                    } catch (Exception ignored) {
+                    }
                 }
             }
         }
@@ -194,6 +236,7 @@ public class V2rayVPNService extends VpnService implements V2rayServicesListener
         try {
             if (mInterface != null) {
                 mInterface.close();
+                mInterface = null;
             }
         } catch (Exception ignored) {
         }
@@ -244,8 +287,21 @@ public class V2rayVPNService extends VpnService implements V2rayServicesListener
         }
     }
 
+    @SuppressWarnings("deprecation")
+    private void stopForegroundCompat() {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                stopForeground(STOP_FOREGROUND_REMOVE);
+            } else {
+                stopForeground(true);
+            }
+        } catch (Exception e) {
+            Log.e("V2rayVPNService", "Error stopping foreground", e);
+        }
+    }
+
     private void stopAllProcess() {
-        stopForeground(true);
+        stopForegroundCompat();
         isRunning = false;
         vpnInterfaceReady = false;
         try {
@@ -270,17 +326,13 @@ public class V2rayVPNService extends VpnService implements V2rayServicesListener
 
         try {
             if (V2rayCoreManager.getInstance().isV2rayCoreRunning()) {
-                V2rayCoreManager.getInstance().stopCore();
+                V2rayCoreManager.getInstance().stopCore(false);
             }
         } catch (Exception e) {
             Log.e("V2rayVPNService", "Error stopping V2ray core in onDestroy", e);
         }
 
-        try {
-            stopForeground(true);
-        } catch (Exception e) {
-            Log.e("V2rayVPNService", "Error stopping foreground in onDestroy", e);
-        }
+        stopForegroundCompat();
 
         try {
             if (mInterface != null) {
@@ -291,13 +343,14 @@ public class V2rayVPNService extends VpnService implements V2rayServicesListener
             Log.e("V2rayVPNService", "Error closing VPN interface in onDestroy", e);
         }
 
+        V2rayCoreManager.getInstance().clearListener(this);
         super.onDestroy();
     }
 
     @Override
     public void onRevoke() {
         try {
-            V2rayCoreManager.getInstance().stopCore();
+            V2rayCoreManager.getInstance().stopCore(false);
         } catch (Exception e) {
             stopAllProcess();
         }

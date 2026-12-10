@@ -2,8 +2,6 @@ package dev.amirzr.flutter_v2ray_client.v2ray.core;
 
 import static dev.amirzr.flutter_v2ray_client.v2ray.utils.Utilities.getUserAssetsPath;
 
-import android.Manifest;
-import android.annotation.SuppressLint;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -11,25 +9,27 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
-import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
 import android.graphics.Color;
 import android.os.Build;
 import android.os.CountDownTimer;
+import android.os.SystemClock;
 import android.util.Log;
-import android.util.Pair;
 
-import androidx.annotation.RequiresApi;
-import androidx.core.app.ActivityCompat;
+import androidx.annotation.Nullable;
 import androidx.core.app.NotificationCompat;
 
 import dev.amirzr.flutter_v2ray_client.v2ray.interfaces.V2rayServicesListener;
-import dev.amirzr.flutter_v2ray_client.v2ray.services.V2rayProxyOnlyService;
-import dev.amirzr.flutter_v2ray_client.v2ray.services.V2rayVPNService;
 import dev.amirzr.flutter_v2ray_client.v2ray.utils.AppConfigs;
 import dev.amirzr.flutter_v2ray_client.v2ray.utils.Utilities;
 import dev.amirzr.flutter_v2ray_client.v2ray.utils.V2rayConfig;
 
 import org.json.JSONObject;
+
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Locale;
+import java.util.Set;
 
 import libv2ray.CoreCallbackHandler;
 import libv2ray.CoreController;
@@ -38,13 +38,18 @@ import libv2ray.V2RayProtector;
 
 public final class V2rayCoreManager {
     private static final int NOTIFICATION_ID = 1;
+    private static final String NOTIFICATION_CHANNEL_ID = "A_FLUTTER_V2RAY_SERVICE_CH_ID";
+    private static final Set<String> IGNORED_TRAFFIC_TAGS = new HashSet<>(
+            Arrays.asList("direct", "blackhole", "dns-out", "dns", "metrics_out", "api"));
+
     private volatile static V2rayCoreManager INSTANCE;
-    public V2rayServicesListener v2rayServicesListener = null;
+    public volatile V2rayServicesListener v2rayServicesListener = null;
     private CoreController coreController;
-    public AppConfigs.V2RAY_STATES V2RAY_STATE = AppConfigs.V2RAY_STATES.V2RAY_DISCONNECTED;
+    public volatile AppConfigs.V2RAY_STATES V2RAY_STATE = AppConfigs.V2RAY_STATES.V2RAY_DISCONNECTED;
     private boolean isLibV2rayCoreInitialized = false;
+    private volatile boolean isRestarting = false;
     private CountDownTimer countDownTimer;
-    private int seconds, minutes, hours;
+    private long startTimeMs = 0L;
     private long totalDownload, totalUpload, uploadSpeed, downloadSpeed;
     private String SERVICE_DURATION = "00:00:00";
 
@@ -75,23 +80,23 @@ public final class V2rayCoreManager {
         return INSTANCE;
     }
 
-    private void makeDurationTimer(final Context context, final boolean enable_traffic_statics) {
-        countDownTimer = new CountDownTimer(7200, 1000) {
-            @RequiresApi(api = Build.VERSION_CODES.M)
-            public void onTick(long millisUntilFinished) {
+    private void cancelDurationTimer() {
+        if (countDownTimer != null) {
+            countDownTimer.cancel();
+            countDownTimer = null;
+        }
+    }
 
-                seconds++;
-                if (seconds == 59) {
-                    minutes++;
-                    seconds = 0;
-                }
-                if (minutes == 59) {
-                    minutes = 0;
-                    hours++;
-                }
-                if (hours == 23) {
-                    hours = 0;
-                }
+    private void makeDurationTimer(final Context context, final boolean enable_traffic_statics) {
+        cancelDurationTimer();
+        countDownTimer = new CountDownTimer(7200, 1000) {
+            @Override
+            public void onTick(long millisUntilFinished) {
+                long elapsedSeconds = Math.max(0L, (SystemClock.elapsedRealtime() - startTimeMs) / 1000L);
+                long hours = elapsedSeconds / 3600L;
+                long minutes = (elapsedSeconds % 3600L) / 60L;
+                long seconds = elapsedSeconds % 60L;
+
                 if (enable_traffic_statics) {
                     long[] delta = queryOutboundTrafficDelta();
                     downloadSpeed = delta[0];
@@ -104,40 +109,61 @@ public final class V2rayCoreManager {
                         Log.i("V2rayCoreManager", "Traffic limit of " + trafficLimitBytes
                                 + " bytes reached, stopping the tunnel.");
                         stopReason = STOP_REASON_TRAFFIC_LIMIT;
-                        stopCore();
+                        stopCore(false);
                         return;
                     }
                 }
-                SERVICE_DURATION = Utilities.convertIntToTwoDigit(hours) + ":" + Utilities.convertIntToTwoDigit(minutes)
-                        + ":" + Utilities.convertIntToTwoDigit(seconds);
-                String packageName = context.getPackageName();
-                Intent connection_info_intent = new Intent(packageName + ".V2RAY_CONNECTION_INFO");
-                connection_info_intent.setPackage(packageName);
-                connection_info_intent.putExtra("STATE", V2rayCoreManager.getInstance().V2RAY_STATE);
-                connection_info_intent.putExtra("DURATION", SERVICE_DURATION);
-                connection_info_intent.putExtra("UPLOAD_SPEED", uploadSpeed);
-                connection_info_intent.putExtra("DOWNLOAD_SPEED", downloadSpeed);
-                connection_info_intent.putExtra("UPLOAD_TRAFFIC", totalUpload);
-                connection_info_intent.putExtra("DOWNLOAD_TRAFFIC", totalDownload);
-                try {
-                    context.sendBroadcast(connection_info_intent);
-                } catch (Exception e) {
-                    Log.w("V2rayCoreManager", "Failed to send connection info broadcast", e);
-                }
+                SERVICE_DURATION = Utilities.convertIntToTwoDigit((int) hours) + ":"
+                        + Utilities.convertIntToTwoDigit((int) minutes) + ":"
+                        + Utilities.convertIntToTwoDigit((int) seconds);
+                sendStatusBroadcast(context, V2RAY_STATE, SERVICE_DURATION,
+                        uploadSpeed, downloadSpeed, totalUpload, totalDownload, null);
             }
 
+            @Override
             public void onFinish() {
-                countDownTimer.cancel();
-                if (V2rayCoreManager.getInstance().isV2rayCoreRunning())
+                cancelDurationTimer();
+                if (V2rayCoreManager.getInstance().isV2rayCoreRunning()) {
                     makeDurationTimer(context, enable_traffic_statics);
+                }
             }
         }.start();
+    }
+
+    private static void sendStatusBroadcast(
+            Context context,
+            AppConfigs.V2RAY_STATES state,
+            String duration,
+            long uploadSpeed,
+            long downloadSpeed,
+            long totalUpload,
+            long totalDownload,
+            @Nullable String stopReason) {
+        String packageName = context.getPackageName();
+        Intent connectionInfoIntent = new Intent(packageName + ".V2RAY_CONNECTION_INFO");
+        connectionInfoIntent.setPackage(packageName);
+        connectionInfoIntent.putExtra("STATE", state);
+        connectionInfoIntent.putExtra("DURATION", duration);
+        connectionInfoIntent.putExtra("UPLOAD_SPEED", uploadSpeed);
+        connectionInfoIntent.putExtra("DOWNLOAD_SPEED", downloadSpeed);
+        connectionInfoIntent.putExtra("UPLOAD_TRAFFIC", totalUpload);
+        connectionInfoIntent.putExtra("DOWNLOAD_TRAFFIC", totalDownload);
+        if (stopReason != null) {
+            connectionInfoIntent.putExtra("STOP_REASON", stopReason);
+        }
+        try {
+            context.sendBroadcast(connectionInfoIntent);
+        } catch (Exception e) {
+            Log.w("V2rayCoreManager", "Failed to send connection info broadcast", e);
+        }
     }
 
     /**
      * Parses {@link CoreController#queryAllOutboundTrafficStats()} output.
      * Format: tag,direction,value;tag,direction,value;
-     * Keeps previous behavior by summing only "proxy" and "block" outbounds.
+     * Dynamically counts all proxied outbound tags (excluding internal/direct tags
+     * such as direct, blackhole, dns-out, dns, metrics_out, api), while keeping
+     * identical behavior for configs using "proxy" / "block".
      *
      * @return long[2] = {downloadDelta, uploadDelta}
      */
@@ -161,7 +187,7 @@ public final class V2rayCoreManager {
                 continue;
             }
             String tag = parts[0];
-            if (!"proxy".equals(tag) && !"block".equals(tag)) {
+            if (tag == null || tag.isEmpty() || IGNORED_TRAFFIC_TAGS.contains(tag.toLowerCase(Locale.US))) {
                 continue;
             }
             long value;
@@ -179,6 +205,26 @@ public final class V2rayCoreManager {
         return new long[] { download, upload };
     }
 
+    /**
+     * Ensures {@code targetService} is bound as the active listener and libv2ray is initialized.
+     */
+    public void attachListener(Service targetService) {
+        if (!isLibV2rayCoreInitialized || coreController == null) {
+            setUpListener(targetService);
+        } else {
+            v2rayServicesListener = (V2rayServicesListener) targetService;
+        }
+    }
+
+    /**
+     * Clears the active listener only when it matches the destroying service.
+     */
+    public void clearListener(V2rayServicesListener listener) {
+        if (v2rayServicesListener == listener) {
+            v2rayServicesListener = null;
+        }
+    }
+
     public void setUpListener(Service targetService) {
         try {
             v2rayServicesListener = (V2rayServicesListener) targetService;
@@ -188,8 +234,9 @@ public final class V2rayCoreManager {
             Libv2ray.useProtector(new V2RayProtector() {
                 @Override
                 public boolean protect(long fd) {
-                    if (v2rayServicesListener != null) {
-                        return v2rayServicesListener.onProtect((int) fd);
+                    V2rayServicesListener listener = v2rayServicesListener;
+                    if (listener != null) {
+                        return listener.onProtect((int) fd);
                     }
                     return true;
                 }
@@ -198,20 +245,23 @@ public final class V2rayCoreManager {
             coreController = Libv2ray.newCoreController(new CoreCallbackHandler() {
                 @Override
                 public long onEmitStatus(long p0, String p1) {
-                    // Currently unused; log for debugging
                     Log.d(V2rayCoreManager.class.getSimpleName(), "onEmitStatus => " + p0 + ": " + p1);
                     return 0;
                 }
 
                 @Override
                 public long shutdown() {
-                    if (v2rayServicesListener == null) {
+                    if (isRestarting) {
+                        // Do not tear down the service or clear the listener while switching servers.
+                        return 0;
+                    }
+                    V2rayServicesListener listener = v2rayServicesListener;
+                    if (listener == null) {
                         Log.e(V2rayCoreManager.class.getSimpleName(), "shutdown failed => can`t find initial service.");
                         return -1;
                     }
                     try {
-                        v2rayServicesListener.stopService();
-                        v2rayServicesListener = null;
+                        listener.stopService();
                         return 0;
                     } catch (Exception e) {
                         Log.e(V2rayCoreManager.class.getSimpleName(), "shutdown failed =>", e);
@@ -221,9 +271,10 @@ public final class V2rayCoreManager {
 
                 @Override
                 public long startup() {
-                    if (v2rayServicesListener != null) {
+                    V2rayServicesListener listener = v2rayServicesListener;
+                    if (listener != null) {
                         try {
-                            v2rayServicesListener.startService();
+                            listener.startService();
                         } catch (Exception e) {
                             Log.e(V2rayCoreManager.class.getSimpleName(), "startup failed => ", e);
                             return -1;
@@ -234,15 +285,13 @@ public final class V2rayCoreManager {
             });
             isLibV2rayCoreInitialized = true;
             SERVICE_DURATION = "00:00:00";
-            seconds = 0;
-            minutes = 0;
-            hours = 0;
+            startTimeMs = 0L;
             uploadSpeed = 0;
             downloadSpeed = 0;
             totalDownload = 0;
             totalUpload = 0;
-            Log.e(V2rayCoreManager.class.getSimpleName(), "setUpListener => new initialize from "
-                    + v2rayServicesListener.getService().getClass().getSimpleName());
+            Log.i(V2rayCoreManager.class.getSimpleName(), "setUpListener => initialized from "
+                    + targetService.getClass().getSimpleName());
         } catch (Exception e) {
             Log.e(V2rayCoreManager.class.getSimpleName(), "setUpListener failed => ", e);
             isLibV2rayCoreInitialized = false;
@@ -258,55 +307,105 @@ public final class V2rayCoreManager {
      *              Pass 0 for proxy-only mode.
      */
     public boolean startCore(final V2rayConfig v2rayConfig, int tunFd) {
-        stopReason = null;
-        clearLastStop(v2rayServicesListener.getService().getApplicationContext());
-        trafficLimitBytes = Math.max(0, v2rayConfig.TRAFFIC_LIMIT_BYTES);
-        trafficLimitBaseline = totalDownload + totalUpload;
-        makeDurationTimer(v2rayServicesListener.getService().getApplicationContext(),
-                v2rayConfig.ENABLE_TRAFFIC_STATICS);
-        V2RAY_STATE = AppConfigs.V2RAY_STATES.V2RAY_CONNECTING;
+        V2rayServicesListener listener = v2rayServicesListener;
+        if (listener == null || listener.getService() == null) {
+            Log.e(V2rayCoreManager.class.getSimpleName(),
+                    "startCore failed => v2rayServicesListener is null.");
+            return false;
+        }
+        Context appContext = listener.getService().getApplicationContext();
+
         if (!isLibV2rayCoreInitialized) {
             Log.e(V2rayCoreManager.class.getSimpleName(),
-                    "startCore failed => LibV2rayCore should be initialize before start.");
+                    "startCore failed => LibV2rayCore should be initialized before start.");
             return false;
         }
         if (isV2rayCoreRunning()) {
-            stopCore();
+            stopCore(true);
         }
+
+        cancelDurationTimer();
+        stopReason = null;
+        clearLastStop(appContext);
+        totalDownload = 0;
+        totalUpload = 0;
+        uploadSpeed = 0;
+        downloadSpeed = 0;
+        SERVICE_DURATION = "00:00:00";
+        trafficLimitBytes = Math.max(0, v2rayConfig.TRAFFIC_LIMIT_BYTES);
+        trafficLimitBaseline = 0;
+        V2RAY_STATE = AppConfigs.V2RAY_STATES.V2RAY_CONNECTING;
+        sendStatusBroadcast(appContext, V2RAY_STATE, SERVICE_DURATION, 0, 0, 0, 0, null);
+
         try {
             if (coreController == null) {
                 Log.e(V2rayCoreManager.class.getSimpleName(), "startCore failed => coreController is null.");
                 return false;
             }
             try {
-                String server = v2rayConfig.CONNECTED_V2RAY_SERVER_ADDRESS + ":"
-                        + v2rayConfig.CONNECTED_V2RAY_SERVER_PORT;
-                Libv2ray.setProtectorServer(server, false);
+                if (v2rayConfig.CONNECTED_V2RAY_SERVER_ADDRESS != null
+                        && !v2rayConfig.CONNECTED_V2RAY_SERVER_ADDRESS.isEmpty()
+                        && v2rayConfig.CONNECTED_V2RAY_SERVER_PORT != null
+                        && !v2rayConfig.CONNECTED_V2RAY_SERVER_PORT.isEmpty()) {
+                    String server = v2rayConfig.CONNECTED_V2RAY_SERVER_ADDRESS + ":"
+                            + v2rayConfig.CONNECTED_V2RAY_SERVER_PORT;
+                    Libv2ray.setProtectorServer(server, false);
+                }
             } catch (Exception ignored) {
             }
             String config = Utilities.stripRemovedTlsOptions(v2rayConfig.V2RAY_FULL_JSON_CONFIG);
             if (tunFd > 0) {
                 config = Utilities.ensureTunInbound(config, 1500);
             }
-            Log.i(V2rayCoreManager.class.getSimpleName(),
-                    "startCore => tunFd=" + tunFd);
+            Log.i(V2rayCoreManager.class.getSimpleName(), "startCore => tunFd=" + tunFd);
             coreController.startLoop(config, tunFd);
+            startTimeMs = SystemClock.elapsedRealtime();
             V2RAY_STATE = AppConfigs.V2RAY_STATES.V2RAY_CONNECTED;
+            makeDurationTimer(appContext, v2rayConfig.ENABLE_TRAFFIC_STATICS);
             if (isV2rayCoreRunning()) {
-                showNotification(v2rayConfig);
+                showNotification(listener.getService(), v2rayConfig);
             }
         } catch (Exception e) {
             Log.e(V2rayCoreManager.class.getSimpleName(), "startCore failed =>", e);
+            cancelDurationTimer();
+            V2RAY_STATE = AppConfigs.V2RAY_STATES.V2RAY_DISCONNECTED;
             return false;
         }
         return true;
     }
 
     public void stopCore() {
+        stopCore(false);
+    }
+
+    /**
+     * Stops the running Xray core.
+     *
+     * @param keepListener when {@code true} (server switch / restart), stops the core loop
+     *                     without tearing down the foreground service, clearing the listener,
+     *                     or emitting a disconnected broadcast.
+     */
+    public void stopCore(boolean keepListener) {
+        cancelDurationTimer();
+
+        if (keepListener) {
+            isRestarting = true;
+            try {
+                if (isV2rayCoreRunning() && coreController != null) {
+                    coreController.stopLoop();
+                }
+            } catch (Exception e) {
+                Log.e(V2rayCoreManager.class.getSimpleName(), "stopCore(keepListener=true) failed =>", e);
+            } finally {
+                isRestarting = false;
+            }
+            return;
+        }
+
+        final V2rayServicesListener listener = v2rayServicesListener;
         try {
-            // Safely cancel notification - handle cases where service might be null
-            if (v2rayServicesListener != null && v2rayServicesListener.getService() != null) {
-                NotificationManager notificationManager = (NotificationManager) v2rayServicesListener.getService()
+            if (listener != null && listener.getService() != null) {
+                NotificationManager notificationManager = (NotificationManager) listener.getService()
                         .getSystemService(Context.NOTIFICATION_SERVICE);
                 if (notificationManager != null) {
                     notificationManager.cancel(NOTIFICATION_ID);
@@ -316,10 +415,6 @@ public final class V2rayCoreManager {
             Log.w("V2rayCoreManager", "Failed to cancel notification", e);
         }
 
-        // stopLoop() runs the core's shutdown() callback, which stops the
-        // service and clears v2rayServicesListener. Keep our own reference so
-        // the disconnected broadcast below is still sent.
-        final V2rayServicesListener listener = v2rayServicesListener;
         try {
             if (isV2rayCoreRunning()) {
                 if (coreController != null) {
@@ -328,9 +423,9 @@ public final class V2rayCoreManager {
                 if (listener != null) {
                     listener.stopService();
                 }
-                Log.e(V2rayCoreManager.class.getSimpleName(), "stopCore success => v2ray core stopped.");
+                Log.i(V2rayCoreManager.class.getSimpleName(), "stopCore success => v2ray core stopped.");
             } else {
-                Log.e(V2rayCoreManager.class.getSimpleName(), "stopCore failed => v2ray core not running.");
+                Log.i(V2rayCoreManager.class.getSimpleName(), "stopCore => v2ray core not running.");
             }
         } catch (Exception e) {
             Log.e(V2rayCoreManager.class.getSimpleName(), "stopCore failed =>", e);
@@ -341,11 +436,10 @@ public final class V2rayCoreManager {
     }
 
     private void sendDisconnectedBroadCast(V2rayServicesListener listener) {
+        cancelDurationTimer();
         V2RAY_STATE = AppConfigs.V2RAY_STATES.V2RAY_DISCONNECTED;
         SERVICE_DURATION = "00:00:00";
-        seconds = 0;
-        minutes = 0;
-        hours = 0;
+        startTimeMs = 0L;
         uploadSpeed = 0;
         downloadSpeed = 0;
         if (listener == null) {
@@ -356,26 +450,8 @@ public final class V2rayCoreManager {
             // Saved before the broadcast: if the app isn't listening it can
             // still find out later why and when the tunnel stopped.
             writeLastStop(context);
-            String packageName = context.getPackageName();
-            Intent connection_info_intent = new Intent(packageName + ".V2RAY_CONNECTION_INFO");
-            connection_info_intent.setPackage(packageName);
-            connection_info_intent.putExtra("STATE", V2rayCoreManager.getInstance().V2RAY_STATE);
-            connection_info_intent.putExtra("DURATION", SERVICE_DURATION);
-            connection_info_intent.putExtra("UPLOAD_SPEED", uploadSpeed);
-            connection_info_intent.putExtra("DOWNLOAD_SPEED", downloadSpeed);
-            connection_info_intent.putExtra("UPLOAD_TRAFFIC", totalUpload);
-            connection_info_intent.putExtra("DOWNLOAD_TRAFFIC", totalDownload);
-            if (stopReason != null) {
-                connection_info_intent.putExtra("STOP_REASON", stopReason);
-            }
-            try {
-                context.sendBroadcast(connection_info_intent);
-            } catch (Exception e) {
-                Log.w("V2rayCoreManager", "Failed to send disconnected broadcast", e);
-            }
-        }
-        if (countDownTimer != null) {
-            countDownTimer.cancel();
+            sendStatusBroadcast(context, V2RAY_STATE, SERVICE_DURATION,
+                    uploadSpeed, downloadSpeed, totalUpload, totalDownload, stopReason);
         }
     }
 
@@ -425,20 +501,17 @@ public final class V2rayCoreManager {
         }
     }
 
-    private String createNotificationChannelID(String appName) {
+    private String createNotificationChannelID(Service service, String appName) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            String channelId = "A_FLUTTER_V2RAY_SERVICE_CH_ID"; // default and constant ID
             try {
-                if (v2rayServicesListener == null || v2rayServicesListener.getService() == null) {
-                    return channelId;
-                }
-
-                NotificationManager notificationManager = (NotificationManager) v2rayServicesListener.getService()
+                NotificationManager notificationManager = (NotificationManager) service
                         .getSystemService(Context.NOTIFICATION_SERVICE);
 
                 String channelName = appName + " Background Service";
-                NotificationChannel channel = new NotificationChannel(channelId, channelName,
-                        NotificationManager.IMPORTANCE_DEFAULT);
+                NotificationChannel channel = new NotificationChannel(
+                        NOTIFICATION_CHANNEL_ID,
+                        channelName,
+                        NotificationManager.IMPORTANCE_LOW);
                 channel.setDescription(channelName);
                 channel.setLightColor(Color.DKGRAY);
                 channel.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
@@ -450,73 +523,97 @@ public final class V2rayCoreManager {
                 Log.w("V2rayCoreManager", "Failed to create notification channel", e);
             }
 
-            return channelId;
+            return NOTIFICATION_CHANNEL_ID;
         }
         return "";
     }
 
-    private void showNotification(final V2rayConfig v2rayConfig) {
-        Service context = v2rayServicesListener.getService();
+    /**
+     * Must be invoked at entry of {@code Service.onStartCommand()} so Android never raises
+     * {@code ForegroundServiceDidNotStartInTimeException}, even if {@code POST_NOTIFICATIONS}
+     * is denied or the service exits early.
+     */
+    public void startForegroundImmediately(Service service, @Nullable V2rayConfig v2rayConfig) {
+        showNotification(service, v2rayConfig);
+    }
+
+    private void showNotification(Service context, @Nullable final V2rayConfig v2rayConfig) {
         if (context == null) {
             return;
         }
 
-        // Check notification permission for Android 13+
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (ActivityCompat.checkSelfPermission(context,
-                    Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                return;
-            }
+        String appName = (v2rayConfig != null && v2rayConfig.APPLICATION_NAME != null
+                && !v2rayConfig.APPLICATION_NAME.isEmpty())
+                ? v2rayConfig.APPLICATION_NAME
+                : (AppConfigs.APPLICATION_NAME != null && !AppConfigs.APPLICATION_NAME.isEmpty()
+                        ? AppConfigs.APPLICATION_NAME
+                        : context.getApplicationInfo().loadLabel(context.getPackageManager()).toString());
+
+        String remark = (v2rayConfig != null && v2rayConfig.REMARK != null && !v2rayConfig.REMARK.isEmpty())
+                ? v2rayConfig.REMARK
+                : appName;
+
+        String disconnectButtonName = (v2rayConfig != null
+                && v2rayConfig.NOTIFICATION_DISCONNECT_BUTTON_NAME != null
+                && !v2rayConfig.NOTIFICATION_DISCONNECT_BUTTON_NAME.isEmpty())
+                ? v2rayConfig.NOTIFICATION_DISCONNECT_BUTTON_NAME
+                : (AppConfigs.NOTIFICATION_DISCONNECT_BUTTON_NAME != null
+                        && !AppConfigs.NOTIFICATION_DISCONNECT_BUTTON_NAME.isEmpty()
+                        ? AppConfigs.NOTIFICATION_DISCONNECT_BUTTON_NAME
+                        : "DISCONNECT");
+
+        int smallIcon = (v2rayConfig != null && v2rayConfig.APPLICATION_ICON != 0)
+                ? v2rayConfig.APPLICATION_ICON
+                : (AppConfigs.APPLICATION_ICON != 0
+                        ? AppConfigs.APPLICATION_ICON
+                        : context.getApplicationInfo().icon);
+        if (smallIcon == 0) {
+            smallIcon = android.R.drawable.ic_lock_lock;
         }
 
+        final int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
+                ? (PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT)
+                : PendingIntent.FLAG_UPDATE_CURRENT;
+
+        PendingIntent notificationContentPendingIntent = null;
         Intent launchIntent = context.getPackageManager().getLaunchIntentForPackage(context.getPackageName());
         if (launchIntent != null) {
-            launchIntent.setAction("FROM_DISCONNECT_BTN");
             launchIntent.setFlags(
                     Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_NEW_TASK);
+            notificationContentPendingIntent = PendingIntent.getActivity(context, 0, launchIntent, flags);
         }
-        final int flags;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            flags = PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT;
-        } else {
-            flags = PendingIntent.FLAG_UPDATE_CURRENT;
-        }
-        PendingIntent notificationContentPendingIntent = PendingIntent.getActivity(
-                context, 0, launchIntent, flags);
 
-        String notificationChannelID = createNotificationChannelID(v2rayConfig.APPLICATION_NAME);
+        String notificationChannelID = createNotificationChannelID(context, appName);
 
-        Intent stopIntent;
-        if (AppConfigs.V2RAY_CONNECTION_MODE == AppConfigs.V2RAY_CONNECTION_MODES.PROXY_ONLY) {
-            stopIntent = new Intent(context, V2rayProxyOnlyService.class);
-        } else if (AppConfigs.V2RAY_CONNECTION_MODE == AppConfigs.V2RAY_CONNECTION_MODES.VPN_TUN) {
-            stopIntent = new Intent(context, V2rayVPNService.class);
-        } else {
-            return;
-        }
+        Intent stopIntent = new Intent(context, context.getClass());
         stopIntent.putExtra("COMMAND", AppConfigs.V2RAY_SERVICE_COMMANDS.STOP_SERVICE);
-
-        PendingIntent pendingIntent = PendingIntent.getService(
-                context, 0, stopIntent, flags);
+        PendingIntent stopPendingIntent = PendingIntent.getService(context, 1, stopIntent, flags);
 
         try {
-            // Build the notification
             NotificationCompat.Builder notificationBuilder = new NotificationCompat.Builder(context,
                     notificationChannelID)
-                    .setSmallIcon(v2rayConfig.APPLICATION_ICON)
-                    .setContentTitle(v2rayConfig.REMARK)
-                    .addAction(0, v2rayConfig.NOTIFICATION_DISCONNECT_BUTTON_NAME, notificationContentPendingIntent)
-                    .setPriority(NotificationCompat.PRIORITY_MIN)
+                    .setSmallIcon(smallIcon)
+                    .setContentTitle(remark)
+                    .addAction(0, disconnectButtonName, stopPendingIntent)
+                    .setPriority(NotificationCompat.PRIORITY_LOW)
                     .setShowWhen(false)
                     .setOnlyAlertOnce(true)
-                    .setContentIntent(notificationContentPendingIntent)
                     .setSilent(true)
                     .setOngoing(true);
 
-            context.startForeground(NOTIFICATION_ID, notificationBuilder.build());
+            if (notificationContentPendingIntent != null) {
+                notificationBuilder.setContentIntent(notificationContentPendingIntent);
+            }
+
+            Notification notification = notificationBuilder.build();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                context.startForeground(NOTIFICATION_ID, notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                context.startForeground(NOTIFICATION_ID, notification);
+            }
         } catch (Exception e) {
-            Log.w("V2rayCoreManager", "Failed to show notification, continuing without notification", e);
-            // VPN/Proxy continues to work even if notification fails
+            Log.w("V2rayCoreManager", "Failed to startForeground notification", e);
         }
     }
 
@@ -528,10 +625,20 @@ public final class V2rayCoreManager {
     }
 
     public Long getConnectedV2rayServerDelay() {
+        return getConnectedV2rayServerDelay(AppConfigs.DELAY_URL);
+    }
+
+    public Long getConnectedV2rayServerDelay(@Nullable final String url) {
         try {
-            if (coreController == null)
+            if (coreController == null) {
                 return -1L;
-            return coreController.measureDelay(AppConfigs.DELAY_URL);
+            }
+            String targetUrl = (url != null && !url.isEmpty())
+                    ? url
+                    : (AppConfigs.DELAY_URL != null && !AppConfigs.DELAY_URL.isEmpty()
+                            ? AppConfigs.DELAY_URL
+                            : "https://google.com/generate_204");
+            return coreController.measureDelay(targetUrl);
         } catch (Exception e) {
             return -1L;
         }
@@ -556,5 +663,4 @@ public final class V2rayCoreManager {
             return -1L;
         }
     }
-
 }

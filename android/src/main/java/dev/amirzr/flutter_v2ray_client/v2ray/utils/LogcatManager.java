@@ -45,6 +45,7 @@ public class LogcatManager {
      */
     public List<String> getLogs(String packageName) {
         List<String> logs = new ArrayList<>();
+        Process process = null;
 
         try {
             LinkedHashSet<String> commandSet = new LinkedHashSet<>();
@@ -53,20 +54,27 @@ public class LogcatManager {
             commandSet.add("-v");
             commandSet.add("time"); // Time format
             commandSet.add("-s"); // Silent mode - only show specified tags
-            // Filter for V2Ray related logs
-            commandSet.add("GoLog,tun2socks," + packageName
-                    + ",AndroidRuntime,System.err,V2rayCoreManager,FlutterV2rayPlugin");
-
-            Process process = Runtime.getRuntime().exec(commandSet.toArray(new String[0]));
-            BufferedReader bufferedReader = new BufferedReader(
-                    new InputStreamReader(process.getInputStream()));
-
-            String line;
-            while ((line = bufferedReader.readLine()) != null) {
-                logs.add(line);
+            // Each tag filter must be a separate argument for `logcat -s`
+            commandSet.add("GoLog:*");
+            commandSet.add("V2rayCoreManager:*");
+            commandSet.add("V2rayVPNService:*");
+            commandSet.add("V2rayProxyOnlyService:*");
+            commandSet.add("FlutterV2rayPlugin:*");
+            commandSet.add("V2rayReceiver:*");
+            commandSet.add("AndroidRuntime:*");
+            commandSet.add("System.err:*");
+            if (packageName != null && !packageName.isEmpty()) {
+                commandSet.add(packageName + ":*");
             }
 
-            bufferedReader.close();
+            process = Runtime.getRuntime().exec(commandSet.toArray(new String[0]));
+            try (BufferedReader bufferedReader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream()))) {
+                String line;
+                while ((line = bufferedReader.readLine()) != null) {
+                    logs.add(line);
+                }
+            }
 
             // Update internal buffer
             synchronized (logBuffer) {
@@ -84,6 +92,10 @@ public class LogcatManager {
         } catch (IOException e) {
             Log.e(TAG, "Failed to get logcat", e);
             logs.add("Error: Failed to retrieve logs - " + e.getMessage());
+        } finally {
+            if (process != null) {
+                process.destroy();
+            }
         }
 
         // Return logs in chronological order: oldest -> newest
@@ -96,12 +108,13 @@ public class LogcatManager {
      * @return true if successful, false otherwise
      */
     public boolean clearLogs() {
+        Process process = null;
         try {
             LinkedHashSet<String> commandSet = new LinkedHashSet<>();
             commandSet.add("logcat");
             commandSet.add("-c"); // Clear logcat buffer
 
-            Process process = Runtime.getRuntime().exec(commandSet.toArray(new String[0]));
+            process = Runtime.getRuntime().exec(commandSet.toArray(new String[0]));
             process.waitFor();
 
             // Clear internal buffer
@@ -113,6 +126,10 @@ public class LogcatManager {
         } catch (IOException | InterruptedException e) {
             Log.e(TAG, "Failed to clear logcat", e);
             return false;
+        } finally {
+            if (process != null) {
+                process.destroy();
+            }
         }
     }
 

@@ -32,19 +32,9 @@ android {
         targetCompatibility JavaVersion.VERSION_1_8
     }
 
-    packagingOptions {
-        jniLibs {
-            useLegacyPackaging = true
-        }
-    }
-
     defaultConfig {
         minSdkVersion 21
-    }
-
-    dependencies {
-        testImplementation 'junit:junit:4.13.2'
-        testImplementation 'org.mockito:mockito-core:5.20.0'
+        consumerProguardFiles 'consumer-rules.pro'
     }
 
     testOptions {
@@ -56,24 +46,23 @@ android {
             }
         }
     }
-    sourceSets {
-        main {
-            jniLibs.srcDirs = ['src/main/jniLibs']
-        }
-    }
 }
 
 
 dependencies {
     implementation(name: "libv2ray", ext: "aar")
     implementation 'androidx.appcompat:appcompat:1.6.1'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.mockito:mockito-core:5.20.0'
 }
 
+// Note: AGP 8+/9 rejects direct `files('libs/libv2ray.aar')` inside a library module
+// during `bundleReleaseAar`, so `flatDir` must remain visible to consumer app modules.
+def pluginLibsDir = file('libs')
 rootProject.allprojects {
     repositories {
         flatDir {
-            // Ensure Gradle looks for libv2ray.aar inside this plugin's libs folder
-            dirs project(':flutter_v2ray_client').file('libs')
+            dirs pluginLibsDir
         }
     }
 }
