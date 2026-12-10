@@ -18,8 +18,12 @@ abstract class V2RayURL {
   /// fragment when it contains unescaped literal `%` characters.
   static String safeDecodeFragment(String fragment) {
     if (fragment.isEmpty) return '';
+    final normalized =
+        (!fragment.contains(' ') && !fragment.contains('%20'))
+            ? fragment.replaceAll('+', '%20')
+            : fragment;
     try {
-      return Uri.decodeFull(fragment.replaceAll('+', '%20'));
+      return Uri.decodeFull(normalized);
     } on ArgumentError {
       return fragment;
     }
@@ -42,7 +46,8 @@ abstract class V2RayURL {
     var normalized = input
         .replaceAll(RegExp(r'\s+'), '')
         .replaceAll('-', '+')
-        .replaceAll('_', '/');
+        .replaceAll('_', '/')
+        .replaceAll('=', '');
     final rem = normalized.length % 4;
     if (rem > 0) {
       normalized += '=' * (4 - rem);
