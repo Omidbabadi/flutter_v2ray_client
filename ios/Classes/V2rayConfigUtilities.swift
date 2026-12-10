@@ -6,6 +6,9 @@ import Darwin
 public enum V2rayConfigUtilities {
     public static let defaultApiPort: Int = 10085
     public static let defaultMtu: Int = 1500
+    private static let ignoredOutboundTags: Set<String> = [
+        "direct", "blackhole", "dns-out", "dns", "metrics_out", "api"
+    ]
 
     /// Sanitizes raw Xray JSON config:
     /// - Strips removed `allowInsecure` TLS keys recursively
@@ -124,6 +127,23 @@ public enum V2rayConfigUtilities {
             return true
         }
         return false
+    }
+
+    /// Returns the tag of the primary proxied outbound, falling back to `"proxy"`.
+    public static func extractPrimaryOutboundTag(from root: [String: Any]) -> String {
+        if let outbounds = root["outbounds"] as? [[String: Any]] {
+            for outbound in outbounds {
+                let proto = (outbound["protocol"] as? String)?.lowercased() ?? ""
+                let tag = (outbound["tag"] as? String) ?? ""
+                if proto == "dns" || proto == "blackhole" || proto == "freedom" {
+                    continue
+                }
+                if !tag.isEmpty && !ignoredOutboundTags.contains(tag.lowercased()) {
+                    return tag
+                }
+            }
+        }
+        return "proxy"
     }
 
     // MARK: - Private Helpers
@@ -332,9 +352,15 @@ public enum V2rayConfigUtilities {
     private static func ensureTunInbound(_ root: inout [String: Any], tunName: String, mtu: Int) {
         var inbounds = (root["inbounds"] as? [[String: Any]]) ?? []
         var hasTun = false
+        var tunTag = "tun"
         for i in inbounds.indices {
             if let proto = inbounds[i]["protocol"] as? String, proto.lowercased() == "tun" {
                 hasTun = true
+                if let existingTag = inbounds[i]["tag"] as? String, !existingTag.isEmpty {
+                    tunTag = existingTag
+                } else {
+                    inbounds[i]["tag"] = tunTag
+                }
                 var settings = (inbounds[i]["settings"] as? [String: Any]) ?? [:]
                 settings["MTU"] = mtu
                 if settings["name"] == nil {
@@ -354,7 +380,7 @@ public enum V2rayConfigUtilities {
 
         if !hasTun {
             let tunInbound: [String: Any] = [
-                "tag": "tun",
+                "tag": tunTag,
                 "protocol": "tun",
                 "settings": [
                     "name": tunName,
@@ -370,38 +396,81 @@ public enum V2rayConfigUtilities {
         }
         root["inbounds"] = inbounds
 
-        // Prefer IPv4 and ensure DNS servers exist
+        // Prefer IPv4 and ensure DNS servers exist unless the config already defines its own.
         var dns = (root["dns"] as? [String: Any]) ?? [:]
-        if dns["queryStrategy"] == nil {
-            dns["queryStrategy"] = "UseIPv4"
-        }
-        if dns["servers"] == nil {
+        let userDefinedDns = (dns["servers"] as? [Any]).map { !$0.isEmpty } ?? false
+        if !userDefinedDns {
+            if dns["queryStrategy"] == nil {
+                dns["queryStrategy"] = "UseIPv4"
+            }
             dns["servers"] = ["1.1.1.1", "8.8.8.8"]
         }
+        if (dns["tag"] as? String)?.isEmpty ?? true {
+            dns["tag"] = "dns"
+        }
+        let dnsTag = (dns["tag"] as? String) ?? "dns"
         root["dns"] = dns
+
+        // Mirror Android's v2rayNG-style DNS hijack so DNS never leaks `direct` on filtered networks:
+        // 1. Port 53 on the TUN inbound is routed to a `dns` outbound (`dns-out`).
+        // 2. Xray DNS module upstream queries (`inboundTag: [dnsTag]`) go through the primary proxy outbound.
+        var outbounds = (root["outbounds"] as? [[String: Any]]) ?? []
+        var dnsOutboundTag = "dns-out"
+        var hasDnsOutbound = false
+        for outbound in outbounds {
+            if (outbound["protocol"] as? String)?.lowercased() == "dns" {
+                hasDnsOutbound = true
+                if let existingTag = outbound["tag"] as? String, !existingTag.isEmpty {
+                    dnsOutboundTag = existingTag
+                }
+                break
+            }
+        }
+        if !hasDnsOutbound {
+            outbounds.append([
+                "tag": dnsOutboundTag,
+                "protocol": "dns"
+            ])
+            root["outbounds"] = outbounds
+        }
+
+        let primaryOutboundTag = extractPrimaryOutboundTag(from: root)
 
         var routing = (root["routing"] as? [String: Any]) ?? [:]
         if routing["domainStrategy"] == nil {
             routing["domainStrategy"] = "AsIs"
         }
         var rules = (routing["rules"] as? [[String: Any]]) ?? []
-        let hasDnsRule = rules.contains { rule in
-            let outbound = rule["outboundTag"] as? String
-            let port = String(describing: rule["port"] ?? "")
-            return outbound == "direct" && port.contains("853")
+
+        var hasPortHijack = false
+        var hasDnsModuleRule = false
+        for rule in rules {
+            if (rule["outboundTag"] as? String) == dnsOutboundTag {
+                hasPortHijack = true
+            }
+            if let inTags = rule["inboundTag"] as? [String], inTags.contains(dnsTag) {
+                hasDnsModuleRule = true
+            }
         }
-        if !hasDnsRule {
-            let dnsPortRule: [String: Any] = [
+
+        var prependedRules: [[String: Any]] = []
+        if !hasPortHijack {
+            prependedRules.append([
                 "type": "field",
-                "port": "53,853",
-                "outboundTag": "direct"
-            ]
-            let dnsIpRule: [String: Any] = [
+                "inboundTag": [tunTag],
+                "port": "53",
+                "outboundTag": dnsOutboundTag
+            ])
+        }
+        if !hasDnsModuleRule {
+            prependedRules.append([
                 "type": "field",
-                "ip": ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4"],
-                "outboundTag": "direct"
-            ]
-            rules.insert(contentsOf: [dnsPortRule, dnsIpRule], at: 0)
+                "inboundTag": [dnsTag],
+                "outboundTag": primaryOutboundTag
+            ])
+        }
+        if !prependedRules.isEmpty {
+            rules.insert(contentsOf: prependedRules, at: 0)
             routing["rules"] = rules
         }
         root["routing"] = routing

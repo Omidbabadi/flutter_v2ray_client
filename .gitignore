@@ -68,6 +68,8 @@ example/android/app/src/main/java/io/flutter/plugins/GeneratedPluginRegistrant.j
 
 
 # iOS & Xcode ignores
+**/.build/
+.build/
 **/Pods/
 **/Podfile.lock
 **/.symlinks/

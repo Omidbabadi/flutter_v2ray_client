@@ -7,10 +7,14 @@ public final class V2rayLogManager {
     public static let shared = V2rayLogManager()
 
     private let maxLogLines = 500
+    /// Cap shared log file at 256 KB so it cannot exhaust the 50 MB NetworkExtension jetsam limit.
+    private let maxLogFileBytes: UInt64 = 256 * 1024
+    private let trimTargetBytes: Int = 128 * 1024
     private let queue = DispatchQueue(label: "dev.amirzr.flutter_v2ray_client.log_queue", attributes: .concurrent)
     private var memoryBuffer: [String] = []
     private var groupIdentifier: String = ""
 
+    /// Only accessed inside `queue` barrier blocks because `DateFormatter` is not thread-safe.
     private let dateFormatter: DateFormatter = {
         let formatter = DateFormatter()
         formatter.dateFormat = "MM-dd HH:mm:ss.SSS"
@@ -44,11 +48,12 @@ public final class V2rayLogManager {
 
     /// Appends a formatted log entry (`MM-dd HH:mm:ss.SSS I/Tag: message`) to the shared log file and buffer.
     public func log(_ message: String, level: String = "I", tag: String = "FlutterV2rayPlugin") {
-        let timestamp = dateFormatter.string(from: Date())
-        let formatted = "\(timestamp) \(level)/\(tag): \(message)"
+        let now = Date()
         NSLog("[\(tag)] \(message)")
 
         queue.async(flags: .barrier) {
+            let timestamp = self.dateFormatter.string(from: now)
+            let formatted = "\(timestamp) \(level)/\(tag): \(message)"
             self.memoryBuffer.append(formatted)
             if self.memoryBuffer.count > self.maxLogLines {
                 self.memoryBuffer.removeFirst(self.memoryBuffer.count - self.maxLogLines)
@@ -136,6 +141,7 @@ public final class V2rayLogManager {
         guard let data = lineWithNewline.data(using: .utf8) else { return }
 
         if FileManager.default.fileExists(atPath: fileURL.path) {
+            rotateIfNeeded(fileURL: fileURL)
             if let handle = try? FileHandle(forWritingTo: fileURL) {
                 defer { try? handle.close() }
                 _ = try? handle.seekToEnd()
@@ -144,5 +150,22 @@ public final class V2rayLogManager {
         } else {
             try? data.write(to: fileURL, options: .atomic)
         }
+    }
+
+    private func rotateIfNeeded(fileURL: URL) {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let size = attrs[.size] as? UInt64,
+              size >= maxLogFileBytes else {
+            return
+        }
+        guard let existing = try? Data(contentsOf: fileURL), existing.count > trimTargetBytes else {
+            return
+        }
+        let startIdx = existing.count - trimTargetBytes
+        var slice = existing.subdata(in: startIdx..<existing.count)
+        if let newlineIdx = slice.firstIndex(of: 0x0A), newlineIdx + 1 < slice.count {
+            slice = slice.subdata(in: (newlineIdx + 1)..<slice.count)
+        }
+        try? slice.write(to: fileURL, options: .atomic)
     }
 }

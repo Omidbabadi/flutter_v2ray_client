@@ -11,10 +11,21 @@ import Darwin
 /// class PacketTunnelProvider: V2rayPacketTunnelProvider {}
 /// ```
 open class V2rayPacketTunnelProvider: NEPacketTunnelProvider {
+    public static let lastStopFileName = "v2ray_last_stop.json"
+    public static let stopReasonTrafficLimit = "TRAFFIC_LIMIT_REACHED"
+
     private let defaultMtu: Int = 1500
     private let defaultApiPort: Int = 10085
     private var activeApiPort: Int = 10085
     private var groupIdentifier: String = ""
+
+    private let stateLock = NSLock()
+    private var trafficLimitBytes: Int64 = 0
+    private var lastDownload: Int64 = 0
+    private var lastUpload: Int64 = 0
+    private var stopReason: String = ""
+    private var lastStopPersisted: Bool = false
+    private var trafficMonitorTimer: DispatchSourceTimer?
 
     open override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         let protoConfig = (protocolConfiguration as? NETunnelProviderProtocol)?.providerConfiguration ?? [:]
@@ -45,6 +56,21 @@ open class V2rayPacketTunnelProvider: NEPacketTunnelProvider {
             ?? (protoConfig["bypassSubnets"] as? [String])
             ?? []
 
+        let limit = (options?["trafficLimitBytes"] as? NSNumber)?.int64Value
+            ?? (protoConfig["trafficLimitBytes"] as? NSNumber)?.int64Value
+            ?? 0
+
+        stateLock.lock()
+        self.trafficLimitBytes = max(0, limit)
+        self.lastDownload = 0
+        self.lastUpload = 0
+        self.stopReason = ""
+        self.lastStopPersisted = false
+        stateLock.unlock()
+
+        stopTrafficMonitor()
+        clearLastStop(groupIdentifier: groupId)
+
         let prepared = V2rayConfigUtilities.prepareRuntimeConfig(
             rawConfig,
             enableTrafficStats: true,
@@ -71,8 +97,18 @@ open class V2rayPacketTunnelProvider: NEPacketTunnelProvider {
                 return
             }
 
+            guard let tunFd = self.resolveTunnelFileDescriptor(), tunFd > 0 else {
+                let err = NSError(
+                    domain: "V2rayPacketTunnelProvider",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to resolve a valid utun file descriptor from NetworkExtension."]
+                )
+                V2rayLogManager.shared.log("startTunnel failed: \(err.localizedDescription)", level: "E", tag: "V2rayPacketTunnelProvider")
+                completionHandler(err)
+                return
+            }
+
             do {
-                let tunFd = self.resolveTunnelFileDescriptor() ?? 0
                 let datDir = LibXrayBridge.shared.prepareAssetsDirectory(groupIdentifier: self.groupIdentifier).path
                 let configFileURL = self.resolveRuntimeConfigFileURL(groupIdentifier: self.groupIdentifier)
 
@@ -82,6 +118,7 @@ open class V2rayPacketTunnelProvider: NEPacketTunnelProvider {
                     configFileURL: configFileURL,
                     tunFd: tunFd
                 )
+                self.startTrafficMonitorIfNeeded()
                 V2rayLogManager.shared.log("Tunnel started successfully (tunFd=\(tunFd))", level: "I", tag: "V2rayPacketTunnelProvider")
                 completionHandler(nil)
             } catch {
@@ -93,6 +130,16 @@ open class V2rayPacketTunnelProvider: NEPacketTunnelProvider {
 
     open override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
         V2rayLogManager.shared.log("Stopping tunnel (reason=\(reason.rawValue))", level: "I", tag: "V2rayPacketTunnelProvider")
+        stopTrafficMonitor()
+
+        if let stats = LibXrayBridge.shared.queryOutboundTraffic(apiPort: activeApiPort) {
+            stateLock.lock()
+            lastDownload = max(lastDownload, stats.download)
+            lastUpload = max(lastUpload, stats.upload)
+            stateLock.unlock()
+        }
+
+        persistLastStopIfNeeded()
         LibXrayBridge.shared.stopXray()
         completionHandler()
     }
@@ -107,9 +154,15 @@ open class V2rayPacketTunnelProvider: NEPacketTunnelProvider {
         switch command {
         case "queryStats":
             let stats = LibXrayBridge.shared.queryOutboundTraffic(apiPort: activeApiPort) ?? (0, 0)
+            stateLock.lock()
+            lastDownload = max(lastDownload, stats.download)
+            lastUpload = max(lastUpload, stats.upload)
+            let currentReason = stopReason
+            stateLock.unlock()
             let response: [String: Any] = [
                 "download": stats.download,
-                "upload": stats.upload
+                "upload": stats.upload,
+                "stopReason": currentReason
             ]
             let data = try? JSONSerialization.data(withJSONObject: response)
             completionHandler?(data)
@@ -131,6 +184,104 @@ open class V2rayPacketTunnelProvider: NEPacketTunnelProvider {
         default:
             completionHandler?(nil)
         }
+    }
+
+    // MARK: - Traffic Limit Monitoring & Last-Stop Persistence
+
+    private func startTrafficMonitorIfNeeded() {
+        stateLock.lock()
+        let limit = trafficLimitBytes
+        stateLock.unlock()
+        guard limit > 0 else { return }
+
+        stopTrafficMonitor()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 2.0, repeating: 2.0)
+        timer.setEventHandler { [weak self] in
+            self?.checkTrafficLimit()
+        }
+        timer.resume()
+        stateLock.lock()
+        self.trafficMonitorTimer = timer
+        stateLock.unlock()
+    }
+
+    private func stopTrafficMonitor() {
+        stateLock.lock()
+        let timer = trafficMonitorTimer
+        trafficMonitorTimer = nil
+        stateLock.unlock()
+        timer?.cancel()
+    }
+
+    private func checkTrafficLimit() {
+        guard let stats = LibXrayBridge.shared.queryOutboundTraffic(apiPort: activeApiPort) else {
+            return
+        }
+        var shouldStop = false
+        var limit: Int64 = 0
+        stateLock.lock()
+        lastDownload = max(lastDownload, stats.download)
+        lastUpload = max(lastUpload, stats.upload)
+        limit = trafficLimitBytes
+        if limit > 0 && stopReason.isEmpty && (lastDownload + lastUpload) >= limit {
+            stopReason = Self.stopReasonTrafficLimit
+            shouldStop = true
+        }
+        stateLock.unlock()
+
+        if shouldStop {
+            V2rayLogManager.shared.log(
+                "Traffic limit of \(limit) bytes reached inside extension, cancelling tunnel.",
+                level: "I",
+                tag: "V2rayPacketTunnelProvider"
+            )
+            stopTrafficMonitor()
+            persistLastStopIfNeeded()
+            LibXrayBridge.shared.stopXray()
+            cancelTunnelWithError(nil)
+        }
+    }
+
+    private func persistLastStopIfNeeded() {
+        stateLock.lock()
+        if lastStopPersisted {
+            stateLock.unlock()
+            return
+        }
+        lastStopPersisted = true
+        let reason = stopReason
+        let upload = lastUpload
+        let download = lastDownload
+        stateLock.unlock()
+
+        guard let url = resolveLastStopFileURL(groupIdentifier: groupIdentifier) else {
+            return
+        }
+        let payload: [String: Any] = [
+            "stopReason": reason,
+            "upload": upload,
+            "download": download,
+            "stoppedAt": Int64(Date().timeIntervalSince1970 * 1000)
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: []) {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    private func clearLastStop(groupIdentifier: String) {
+        guard let url = resolveLastStopFileURL(groupIdentifier: groupIdentifier) else {
+            return
+        }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    private func resolveLastStopFileURL(groupIdentifier: String) -> URL? {
+        if !groupIdentifier.isEmpty,
+           let container = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupIdentifier) {
+            return container.appendingPathComponent(Self.lastStopFileName)
+        }
+        return nil
     }
 
     // MARK: - Network Settings Construction
@@ -195,58 +346,30 @@ open class V2rayPacketTunnelProvider: NEPacketTunnelProvider {
 
     // MARK: - TUN File Descriptor Discovery
 
-    /// Locates the underlying `utun` file descriptor created by `NEPacketTunnelProvider`.
+    /// Locates the underlying `utun` file descriptor created by `NEPacketTunnelProvider`
+    /// using public POSIX socket inspection (`AF_SYSTEM` + `SYSPROTO_CONTROL` / `UTUN_OPT_IFNAME`),
+    /// avoiding private KVC (`packetFlow.socket.fileDescriptor`).
     private func resolveTunnelFileDescriptor() -> Int32? {
-        // 1. Try KVC on packetFlow (`socket.fileDescriptor`)
-        if let fd = (packetFlow.value(forKeyPath: "socket.fileDescriptor") as? NSNumber)?.int32Value, fd > 0 {
-            return fd
-        }
+        let sysprotoControl: Int32 = 2   // SYSPROTO_CONTROL
+        let utunOptIfname: Int32 = 2     // UTUN_OPT_IFNAME
+        var buf = [CChar](repeating: 0, count: Int(IFNAMSIZ) + 1)
 
-        // 2. Scan open file descriptors for `utun` ctl_info / getsockopt
-        let CTLIOCGINFO: UInt = 0xC0644E03
-        struct ctl_info {
-            var ctl_id: UInt32 = 0
-            var ctl_name: (
-                CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
-                CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
-                CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
-                CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
-                CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
-                CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
-                CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
-                CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
-                CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
-                CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
-                CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar,
-                CChar, CChar, CChar, CChar, CChar, CChar, CChar, CChar
-            ) = (
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-            )
-        }
-
-        let controlName = "com.apple.net.utun_control"
         for fd: Int32 in 0...1024 {
-            var info = ctl_info()
-            withUnsafeMutablePointer(to: &info.ctl_name) { ptr in
-                ptr.withMemoryRebound(to: CChar.self, capacity: 96) { charPtr in
-                    _ = strncpy(charPtr, controlName, 95)
+            var storage = sockaddr_storage()
+            var addrLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let peerRes = withUnsafeMutablePointer(to: &storage) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    getpeername(fd, $0, &addrLen)
                 }
             }
-            if ioctl(fd, CTLIOCGINFO, &info) == 0 {
-                return fd
+            guard peerRes == 0, Int32(storage.ss_family) == AF_SYSTEM else {
+                continue
             }
-        }
 
-        // 3. Fallback: check `ifname` via `getsockopt(fd, SYSPROTO_CONTROL, UTUN_OPT_IFNAME, ...)`
-        var buf = [CChar](repeating: 0, count: Int(IFNAMSIZ))
-        for fd: Int32 in 0...1024 {
-            var len = socklen_t(buf.count)
-            if getsockopt(fd, 2, 2, &buf, &len) == 0 {
+            var len = socklen_t(IFNAMSIZ)
+            buf[0] = 0
+            if getsockopt(fd, sysprotoControl, utunOptIfname, &buf, &len) == 0 {
+                buf[Int(IFNAMSIZ)] = 0
                 let name = String(cString: buf)
                 if name.hasPrefix("utun") {
                     return fd

@@ -1,5 +1,5 @@
 name: flutter_v2ray_client
-description: Flutter client plugin for Xray/V2Ray on Android (VPN mode & proxy-only) with modernized API and docs.
+description: Flutter client plugin for Xray/V2Ray on Android and iOS (VPN mode & proxy-only) with modernized API and docs.
 
 topics:
   - vpn

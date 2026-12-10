@@ -11,6 +11,7 @@ public final class LibXrayBridge {
     public static let shared = LibXrayBridge()
 
     private static let apiVersion: Int = 3
+    private static let envLock = NSLock()
 
     private typealias CGoInvokeFn = @convention(c) (UnsafeMutablePointer<CChar>?) -> UnsafeMutablePointer<CChar>?
     private typealias CGoFreeFn = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
@@ -21,6 +22,18 @@ public final class LibXrayBridge {
     private let lock = NSLock()
 
     private init() {}
+
+    private func setEnvLocked(_ key: String, _ value: String) {
+        Self.envLock.lock()
+        defer { Self.envLock.unlock() }
+        setenv(key, value, 1)
+    }
+
+    private func unsetEnvLocked(_ key: String) {
+        Self.envLock.lock()
+        defer { Self.envLock.unlock() }
+        unsetenv(key)
+    }
 
     public var isCoreRunning: Bool {
         lock.lock()
@@ -51,10 +64,13 @@ public final class LibXrayBridge {
         try? FileManager.default.createDirectory(at: baseDir, withIntermediateDirectories: true)
 
         let geoFiles = ["geoip.dat", "geosite.dat"]
-        let candidateBundles: [Bundle] = [
+        var candidateBundles: [Bundle] = [
             Bundle.main,
             Bundle(for: LibXrayBridge.self)
         ]
+        #if SWIFT_PACKAGE
+        candidateBundles.append(Bundle.module)
+        #endif
 
         for file in geoFiles {
             let dest = baseDir.appendingPathComponent(file)
@@ -64,27 +80,29 @@ public final class LibXrayBridge {
             let name = (file as NSString).deletingPathExtension
             let ext = (file as NSString).pathExtension
             for bundle in candidateBundles {
-                if let src = bundle.url(forResource: name, withExtension: ext) {
+                if let src = bundle.url(forResource: name, withExtension: ext)
+                    ?? bundle.url(forResource: name, withExtension: ext, subdirectory: "Assets") {
                     try? FileManager.default.copyItem(at: src, to: dest)
                     break
                 }
             }
         }
 
-        setenv("xray.location.asset", baseDir.path, 1)
-        setenv("XRAY_LOCATION_ASSET", baseDir.path, 1)
+        setEnvLocked("xray.location.asset", baseDir.path)
+        setEnvLocked("XRAY_LOCATION_ASSET", baseDir.path)
         return baseDir
     }
 
     // MARK: - Core Lifecycle
 
     /// Starts Xray using `XTLS/libXray` API v3 (`method: "runXray"`, `payload: {"xrayJson": ...}`).
+    /// Defaults `GOMEMLIMIT` to `24MiB` to stay safely below the 50 MB iOS NetworkExtension jetsam limit.
     public func startXray(
         configJSON: String,
         datDir: String,
         configFileURL: URL,
         tunFd: Int32 = 0,
-        maxMemory: Int64 = 45 * 1024 * 1024
+        maxMemory: Int64 = 24 * 1024 * 1024
     ) throws {
         lock.lock()
         defer { lock.unlock() }
@@ -93,16 +111,22 @@ public final class LibXrayBridge {
             _ = stopXrayInternal()
         }
 
-        setenv("xray.location.asset", datDir, 1)
-        setenv("XRAY_LOCATION_ASSET", datDir, 1)
-        setenv("GOMEMLIMIT", "\(maxMemory)B", 1)
+        setEnvLocked("xray.location.asset", datDir)
+        setEnvLocked("XRAY_LOCATION_ASSET", datDir)
+        let memLimitStr: String
+        if maxMemory > 0 && maxMemory % (1024 * 1024) == 0 {
+            memLimitStr = "\(maxMemory / (1024 * 1024))MiB"
+        } else {
+            memLimitStr = "\(maxMemory)B"
+        }
+        setEnvLocked("GOMEMLIMIT", memLimitStr)
 
         if tunFd > 0 {
-            setenv("XRAY_TUN_FD", String(tunFd), 1)
-            setenv("xray.tun.fd", String(tunFd), 1)
+            setEnvLocked("XRAY_TUN_FD", String(tunFd))
+            setEnvLocked("xray.tun.fd", String(tunFd))
         } else {
-            unsetenv("XRAY_TUN_FD")
-            unsetenv("xray.tun.fd")
+            unsetEnvLocked("XRAY_TUN_FD")
+            unsetEnvLocked("xray.tun.fd")
         }
 
         try configJSON.write(to: configFileURL, atomically: true, encoding: .utf8)
@@ -111,7 +135,7 @@ public final class LibXrayBridge {
         if let response = try invokeAPIV3(method: "runXray", payload: ["xrayJson": configJSON]) {
             try validateInvokeEnvelope(response, context: "runXray")
             isCoreRunningFlag = true
-            V2rayLogManager.shared.log("Xray core started via CGoInvoke(runXray) (tunFd=\(tunFd))", level: "I", tag: "LibXrayBridge")
+            V2rayLogManager.shared.log("Xray core started via CGoInvoke(runXray) (tunFd=\(tunFd), GOMEMLIMIT=\(memLimitStr))", level: "I", tag: "LibXrayBridge")
             return
         }
 
@@ -148,8 +172,8 @@ public final class LibXrayBridge {
     private func stopXrayInternal() -> Bool {
         defer {
             isCoreRunningFlag = false
-            unsetenv("XRAY_TUN_FD")
-            unsetenv("xray.tun.fd")
+            unsetEnvLocked("XRAY_TUN_FD")
+            unsetEnvLocked("xray.tun.fd")
         }
         if let resp = try? invokeAPIV3(method: "stopXray", payload: nil) {
             let ok = (resp["success"] as? Bool) ?? true
@@ -166,15 +190,15 @@ public final class LibXrayBridge {
     // MARK: - Server Delay / Ping
 
     /// Measures server delay (in milliseconds) using `XTLS/libXray` API v3 `pingBatch`
-    /// (when no managed Xray instance is running in the current process) or via an isolated temporary proxy session.
+    /// (requires no active managed Xray instance in the current process).
     public func measureOutboundDelay(
         configJSON: String,
         url: String,
         datDir: String,
         timeoutSeconds: Int = 10
     ) -> Int {
-        setenv("xray.location.asset", datDir, 1)
-        setenv("XRAY_LOCATION_ASSET", datDir, 1)
+        setEnvLocked("xray.location.asset", datDir)
+        setEnvLocked("XRAY_LOCATION_ASSET", datDir)
 
         let sanitizedConfig = V2rayConfigUtilities.prepareDelayTestConfig(configJSON)
         let outboundTag = extractPrimaryOutboundTag(from: sanitizedConfig) ?? "proxy"
@@ -182,7 +206,7 @@ public final class LibXrayBridge {
 
         // 1. Primary path: XTLS/libXray API v3 `pingBatch`
         // Note: `pingBatch` requires no active managed Xray instance in the same process.
-        // In VPN mode, Xray runs inside the PacketTunnel extension process, so the main app process is clean!
+        // In VPN mode, Xray runs inside the PacketTunnel extension process, so the main app process is clean.
         let pingBatchPayload: [String: Any] = [
             "configs": [
                 [
@@ -209,12 +233,11 @@ public final class LibXrayBridge {
                 }
                 return -1
             } else if let errStr = response["error"] as? String {
-                V2rayLogManager.shared.log("pingBatch invoke note: \(errStr)", level: "W", tag: "LibXrayBridge")
-                // If pingBatch returned "pingBatch requires an isolated process without a managed Xray instance"
-                // (e.g., while proxy-only mode is active in the same process), fall back to connected proxy probe:
+                V2rayLogManager.shared.log("pingBatch unavailable: \(errStr)", level: "W", tag: "LibXrayBridge")
+                // Do NOT fall back to probing the currently active proxy-only session, because
+                // that would report the active server's latency instead of the requested config.
                 if errStr.contains("isolated process") {
-                    let localPort = extractLocalSocksOrHttpPort(from: sanitizedConfig)
-                    return measureConnectedDelay(url: url, localProxyPort: localPort, timeoutSeconds: TimeInterval(timeoutSeconds))
+                    return -1
                 }
             }
         }
@@ -226,7 +249,7 @@ public final class LibXrayBridge {
             try? FileManager.default.removeItem(at: tempConfigURL)
         }
         if let _ = try? sanitizedConfig.write(to: tempConfigURL, atomically: true, encoding: .utf8) {
-            let localPort = extractLocalSocksOrHttpPort(from: sanitizedConfig) ?? 10808
+            let localPort = extractLocalSocksOrHttpPort(from: sanitizedConfig)?.port ?? 10808
             let legacyPing: [String: Any] = [
                 "datDir": datDir,
                 "configPath": tempConfigURL.path,
@@ -246,7 +269,14 @@ public final class LibXrayBridge {
     }
 
     /// Measures delay through the currently connected tunnel or local proxy by timing an HTTP request to `url`.
-    public func measureConnectedDelay(url: String, localProxyPort: Int? = nil, timeoutSeconds: TimeInterval = 5.0) -> Int {
+    /// When `localProxyPort` is specified, set `isSocksProxy = true` for SOCKS5-only ports so `URLSession`
+    /// does not attempt HTTP CONNECT against a SOCKS port.
+    public func measureConnectedDelay(
+        url: String,
+        localProxyPort: Int? = nil,
+        isSocksProxy: Bool = false,
+        timeoutSeconds: TimeInterval = 5.0
+    ) -> Int {
         guard let targetURL = URL(string: url) else { return -1 }
 
         let config = URLSessionConfiguration.ephemeral
@@ -254,17 +284,22 @@ public final class LibXrayBridge {
         config.timeoutIntervalForResource = timeoutSeconds
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         if let port = localProxyPort, port > 0 {
-            config.connectionProxyDictionary = [
-                "HTTPEnable": 1,
-                "HTTPProxy": "127.0.0.1",
-                "HTTPPort": port,
-                "HTTPSEnable": 1,
-                "HTTPSProxy": "127.0.0.1",
-                "HTTPSPort": port,
-                "SOCKSEnable": 1,
-                "SOCKSProxy": "127.0.0.1",
-                "SOCKSPort": port
-            ]
+            if isSocksProxy {
+                config.connectionProxyDictionary = [
+                    "SOCKSEnable": 1,
+                    "SOCKSProxy": "127.0.0.1",
+                    "SOCKSPort": port
+                ]
+            } else {
+                config.connectionProxyDictionary = [
+                    "HTTPEnable": 1,
+                    "HTTPProxy": "127.0.0.1",
+                    "HTTPPort": port,
+                    "HTTPSEnable": 1,
+                    "HTTPSProxy": "127.0.0.1",
+                    "HTTPSPort": port
+                ]
+            }
         }
         let session = URLSession(configuration: config)
         var request = URLRequest(url: targetURL)
@@ -471,17 +506,13 @@ public final class LibXrayBridge {
 
     private func extractPrimaryOutboundTag(from configJSON: String) -> String? {
         guard let data = configJSON.data(using: .utf8),
-              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-              let outbounds = root["outbounds"] as? [[String: Any]],
-              let first = outbounds.first,
-              let tag = first["tag"] as? String,
-              !tag.isEmpty else {
+              let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             return nil
         }
-        return tag
+        return V2rayConfigUtilities.extractPrimaryOutboundTag(from: root)
     }
 
-    private func extractLocalSocksOrHttpPort(from configJSON: String) -> Int? {
+    private func extractLocalSocksOrHttpPort(from configJSON: String) -> (port: Int, isSocks: Bool)? {
         guard let data = configJSON.data(using: .utf8),
               let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let inbounds = root["inbounds"] as? [[String: Any]] else {
@@ -492,14 +523,14 @@ public final class LibXrayBridge {
             if let proto = (inbound["protocol"] as? String)?.lowercased(),
                proto == "http",
                let port = (inbound["port"] as? NSNumber)?.intValue, port > 0 {
-                return port
+                return (port, false)
             }
         }
         for inbound in inbounds {
             if let proto = (inbound["protocol"] as? String)?.lowercased(),
                proto == "socks",
                let port = (inbound["port"] as? NSNumber)?.intValue, port > 0 {
-                return port
+                return (port, true)
             }
         }
         return nil
@@ -517,7 +548,7 @@ public final class LibXrayBridge {
 
         // Format 1: `/debug/vars` -> `stats.outbound.<tag>.downlink` or `stats.outbound.<tag>.traffic.downlink`
         if let outboundDict = dict["outbound"] as? [String: Any] {
-            let ignoredTags: Set<String> = ["direct", "blackhole", "metrics_out", "api"]
+            let ignoredTags: Set<String> = ["direct", "blackhole", "dns-out", "dns", "metrics_out", "api"]
             for (tag, metricsAny) in outboundDict where !ignoredTags.contains(tag.lowercased()) {
                 guard let metrics = metricsAny as? [String: Any] else { continue }
                 if let traffic = metrics["traffic"] as? [String: Any] {
@@ -533,8 +564,12 @@ public final class LibXrayBridge {
 
         // Format 2: StatsService array `{"stat": [{"name": "outbound>>>proxy>>>traffic>>>downlink", "value": 123}]}`
         if let statArray = dict["stat"] as? [[String: Any]] {
+            let ignoredTags: Set<String> = ["direct", "blackhole", "dns-out", "dns", "metrics_out", "api"]
             for item in statArray {
                 guard let name = item["name"] as? String else { continue }
+                let parts = name.components(separatedBy: ">>>")
+                guard parts.count == 4, parts[0] == "outbound", parts[2] == "traffic" else { continue }
+                if ignoredTags.contains(parts[1].lowercased()) { continue }
                 let val: Int64
                 if let vNum = item["value"] as? NSNumber {
                     val = vNum.int64Value
@@ -544,11 +579,9 @@ public final class LibXrayBridge {
                     val = 0
                 }
 
-                if name.contains("outbound>>>proxy>>>traffic>>>downlink") ||
-                   name.contains("outbound>>>block>>>traffic>>>downlink") {
+                if parts[3] == "downlink" {
                     download += val
-                } else if name.contains("outbound>>>proxy>>>traffic>>>uplink") ||
-                          name.contains("outbound>>>block>>>traffic>>>uplink") {
+                } else if parts[3] == "uplink" {
                     upload += val
                 }
             }

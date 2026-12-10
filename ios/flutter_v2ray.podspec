@@ -13,23 +13,33 @@ Flutter plugin providing V2Ray/Xray client control (VPN mode via NEPacketTunnelP
   s.license          = { :file => '../LICENSE' }
   s.author           = { 'Amir Ziari' => 'ahz85955@gmail.com' }
   s.source           = { :path => '.' }
-  s.source_files     = 'Classes/**/*'
+  s.source_files     = 'Classes/**/*.swift'
   s.dependency 'Flutter'
   s.platform         = :ios, '15.0'
   s.frameworks       = 'NetworkExtension', 'SystemConfiguration'
   s.libraries        = 'resolv', 'c++'
 
-  # Automatically link LibXray.xcframework (or any custom *.xcframework) placed in ios/Frameworks/
-  frameworks_dir = File.join(__dir__, 'Frameworks')
-  xcframeworks = Dir.glob(File.join(frameworks_dir, '*.xcframework')).map { |f| "Frameworks/#{File.basename(f)}" }
+  # Automatically link LibXray.xcframework (canonical SPM location, with ios/Frameworks fallback)
+  frameworks_rel = 'flutter_v2ray_client/Frameworks'
+  frameworks_dir = File.join(__dir__, frameworks_rel)
+  unless Dir.exist?(frameworks_dir) && !Dir.glob(File.join(frameworks_dir, '*.xcframework')).empty?
+    frameworks_rel = 'Frameworks'
+    frameworks_dir = File.join(__dir__, frameworks_rel)
+  end
+  xcframeworks = Dir.glob(File.join(frameworks_dir, '*.xcframework')).map { |f| "#{frameworks_rel}/#{File.basename(f)}" }
   unless xcframeworks.empty?
     s.vendored_frameworks = xcframeworks
   end
 
-  # Bundle geoip.dat / geosite.dat if placed in ios/Assets/
-  assets_dir = File.join(__dir__, 'Assets')
+  # Bundle geoip.dat / geosite.dat (canonical SPM location, with ios/Assets fallback)
+  assets_rel = 'flutter_v2ray_client/Classes/Assets'
+  assets_dir = File.join(__dir__, assets_rel)
+  unless Dir.exist?(assets_dir) && !Dir.empty?(assets_dir)
+    assets_rel = 'Assets'
+    assets_dir = File.join(__dir__, assets_rel)
+  end
   if Dir.exist?(assets_dir) && !Dir.empty?(assets_dir)
-    s.resources = ['Assets/*']
+    s.resources = ["#{assets_rel}/*"]
   end
 
   # Flutter.framework does not contain a i386 slice.
