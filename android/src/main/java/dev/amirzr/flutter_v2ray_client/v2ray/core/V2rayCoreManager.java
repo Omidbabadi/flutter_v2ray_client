@@ -2,6 +2,7 @@ package dev.amirzr.flutter_v2ray_client.v2ray.core;
 
 import static dev.amirzr.flutter_v2ray_client.v2ray.utils.Utilities.getUserAssetsPath;
 
+import android.Manifest;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
@@ -9,6 +10,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.content.pm.ServiceInfo;
 import android.graphics.Color;
 import android.os.Build;
@@ -39,6 +41,7 @@ import libv2ray.V2RayProtector;
 public final class V2rayCoreManager {
     private static final int NOTIFICATION_ID = 1;
     private static final String NOTIFICATION_CHANNEL_ID = "A_FLUTTER_V2RAY_SERVICE_CH_ID";
+    private static final long NOTIFICATION_UPDATE_INTERVAL_MS = 2000L;
     private static final Set<String> IGNORED_TRAFFIC_TAGS = new HashSet<>(
             Arrays.asList("direct", "blackhole", "dns-out", "dns", "metrics_out", "api"));
 
@@ -52,6 +55,11 @@ public final class V2rayCoreManager {
     private long startTimeMs = 0L;
     private long totalDownload, totalUpload, uploadSpeed, downloadSpeed;
     private String SERVICE_DURATION = "00:00:00";
+    private final Object notificationLock = new Object();
+    private volatile boolean isNotificationActive = false;
+    private NotificationCompat.Builder activeNotificationBuilder = null;
+    private long lastNotificationUpdateMs = 0L;
+    private String lastNotificationContentText = null;
 
     /** Public stop reason sent when the traffic limit stops the tunnel. */
     public static final String STOP_REASON_TRAFFIC_LIMIT = "TRAFFIC_LIMIT_REACHED";
@@ -118,6 +126,7 @@ public final class V2rayCoreManager {
                         + Utilities.convertIntToTwoDigit((int) seconds);
                 sendStatusBroadcast(context, V2RAY_STATE, SERVICE_DURATION,
                         uploadSpeed, downloadSpeed, totalUpload, totalDownload, null);
+                updateNotification(enable_traffic_statics);
             }
 
             @Override
@@ -403,6 +412,7 @@ public final class V2rayCoreManager {
         }
 
         final V2rayServicesListener listener = v2rayServicesListener;
+        clearActiveNotificationState();
         try {
             if (listener != null && listener.getService() != null) {
                 NotificationManager notificationManager = (NotificationManager) listener.getService()
@@ -437,6 +447,7 @@ public final class V2rayCoreManager {
 
     private void sendDisconnectedBroadCast(V2rayServicesListener listener) {
         cancelDurationTimer();
+        clearActiveNotificationState();
         V2RAY_STATE = AppConfigs.V2RAY_STATES.V2RAY_DISCONNECTED;
         SERVICE_DURATION = "00:00:00";
         startTimeMs = 0L;
@@ -542,35 +553,140 @@ public final class V2rayCoreManager {
             return;
         }
 
-        String appName = (v2rayConfig != null && v2rayConfig.APPLICATION_NAME != null
-                && !v2rayConfig.APPLICATION_NAME.isEmpty())
-                ? v2rayConfig.APPLICATION_NAME
-                : (AppConfigs.APPLICATION_NAME != null && !AppConfigs.APPLICATION_NAME.isEmpty()
-                        ? AppConfigs.APPLICATION_NAME
-                        : context.getApplicationInfo().loadLabel(context.getPackageManager()).toString());
+        String appName = resolveAppName(context, v2rayConfig);
+        String remark = resolveRemark(appName, v2rayConfig);
+        String disconnectButtonName = resolveDisconnectButtonName(v2rayConfig);
+        int smallIcon = resolveSmallIcon(context, v2rayConfig);
+        String notificationChannelID = createNotificationChannelID(context, appName);
 
-        String remark = (v2rayConfig != null && v2rayConfig.REMARK != null && !v2rayConfig.REMARK.isEmpty())
-                ? v2rayConfig.REMARK
-                : appName;
+        NotificationCompat.Builder notificationBuilder = buildNotificationBuilder(
+                context, notificationChannelID, smallIcon, remark, disconnectButtonName);
 
-        String disconnectButtonName = (v2rayConfig != null
-                && v2rayConfig.NOTIFICATION_DISCONNECT_BUTTON_NAME != null
-                && !v2rayConfig.NOTIFICATION_DISCONNECT_BUTTON_NAME.isEmpty())
-                ? v2rayConfig.NOTIFICATION_DISCONNECT_BUTTON_NAME
-                : (AppConfigs.NOTIFICATION_DISCONNECT_BUTTON_NAME != null
-                        && !AppConfigs.NOTIFICATION_DISCONNECT_BUTTON_NAME.isEmpty()
-                        ? AppConfigs.NOTIFICATION_DISCONNECT_BUTTON_NAME
-                        : "DISCONNECT");
-
-        int smallIcon = (v2rayConfig != null && v2rayConfig.APPLICATION_ICON != 0)
-                ? v2rayConfig.APPLICATION_ICON
-                : (AppConfigs.APPLICATION_ICON != 0
-                        ? AppConfigs.APPLICATION_ICON
-                        : context.getApplicationInfo().icon);
-        if (smallIcon == 0) {
-            smallIcon = android.R.drawable.ic_lock_lock;
+        String initialContentText = null;
+        if (V2RAY_STATE == AppConfigs.V2RAY_STATES.V2RAY_CONNECTED) {
+            initialContentText = buildNotificationContentText(
+                    v2rayConfig != null && v2rayConfig.ENABLE_TRAFFIC_STATICS);
+            notificationBuilder.setContentText(initialContentText);
         }
 
+        try {
+            Notification notification = notificationBuilder.build();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                context.startForeground(NOTIFICATION_ID, notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            } else {
+                context.startForeground(NOTIFICATION_ID, notification);
+            }
+            synchronized (notificationLock) {
+                activeNotificationBuilder = notificationBuilder;
+                isNotificationActive = true;
+                lastNotificationUpdateMs = SystemClock.elapsedRealtime();
+                lastNotificationContentText = initialContentText;
+            }
+        } catch (Exception e) {
+            Log.w("V2rayCoreManager", "Failed to startForeground notification", e);
+        }
+    }
+
+    private void updateNotification(boolean enableTrafficStats) {
+        if (!isNotificationActive || V2RAY_STATE != AppConfigs.V2RAY_STATES.V2RAY_CONNECTED) {
+            return;
+        }
+        V2rayServicesListener listener = v2rayServicesListener;
+        Service service = listener != null ? listener.getService() : null;
+        if (service == null || !canPostNotifications(service)) {
+            return;
+        }
+        NotificationManager notificationManager = (NotificationManager) service
+                .getSystemService(Context.NOTIFICATION_SERVICE);
+        if (notificationManager == null) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N
+                && !notificationManager.areNotificationsEnabled()) {
+            return;
+        }
+
+        long now = SystemClock.elapsedRealtime();
+        Notification notificationToPost;
+        synchronized (notificationLock) {
+            if (!isNotificationActive || activeNotificationBuilder == null) {
+                return;
+            }
+            if (now - lastNotificationUpdateMs < NOTIFICATION_UPDATE_INTERVAL_MS) {
+                return;
+            }
+            String contentText = buildNotificationContentText(enableTrafficStats);
+            if (contentText.equals(lastNotificationContentText)) {
+                return;
+            }
+            activeNotificationBuilder
+                    .setContentText(contentText)
+                    .setOnlyAlertOnce(true)
+                    .setSilent(true);
+            notificationToPost = activeNotificationBuilder.build();
+            lastNotificationUpdateMs = now;
+            lastNotificationContentText = contentText;
+        }
+
+        try {
+            notificationManager.notify(NOTIFICATION_ID, notificationToPost);
+        } catch (Exception e) {
+            Log.w("V2rayCoreManager", "Failed to update ongoing notification", e);
+        }
+    }
+
+    private void clearActiveNotificationState() {
+        synchronized (notificationLock) {
+            isNotificationActive = false;
+            activeNotificationBuilder = null;
+            lastNotificationContentText = null;
+            lastNotificationUpdateMs = 0L;
+        }
+    }
+
+    private static boolean canPostNotifications(@Nullable Context context) {
+        if (context == null) {
+            return false;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS)
+                    == PackageManager.PERMISSION_GRANTED;
+        }
+        return true;
+    }
+
+    private String buildNotificationContentText(boolean includeTrafficStats) {
+        if (includeTrafficStats) {
+            return "↓ " + formatSpeed(downloadSpeed) + " · ↑ " + formatSpeed(uploadSpeed)
+                    + " · " + SERVICE_DURATION;
+        }
+        return SERVICE_DURATION;
+    }
+
+    private static String formatSpeed(long bytesPerSecond) {
+        long safeBytes = Math.max(0L, bytesPerSecond);
+        if (safeBytes < 1024L) {
+            return safeBytes + " B/s";
+        }
+        double kb = safeBytes / 1024.0;
+        if (kb < 1024.0) {
+            return String.format(Locale.US, "%.1f KB/s", kb);
+        }
+        double mb = kb / 1024.0;
+        if (mb < 1024.0) {
+            return String.format(Locale.US, "%.1f MB/s", mb);
+        }
+        double gb = mb / 1024.0;
+        return String.format(Locale.US, "%.2f GB/s", gb);
+    }
+
+    private static NotificationCompat.Builder buildNotificationBuilder(
+            Service context,
+            String notificationChannelID,
+            int smallIcon,
+            String remark,
+            String disconnectButtonName) {
         final int flags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
                 ? (PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT)
                 : PendingIntent.FLAG_UPDATE_CURRENT;
@@ -583,38 +699,65 @@ public final class V2rayCoreManager {
             notificationContentPendingIntent = PendingIntent.getActivity(context, 0, launchIntent, flags);
         }
 
-        String notificationChannelID = createNotificationChannelID(context, appName);
-
         Intent stopIntent = new Intent(context, context.getClass());
         stopIntent.putExtra("COMMAND", AppConfigs.V2RAY_SERVICE_COMMANDS.STOP_SERVICE);
         PendingIntent stopPendingIntent = PendingIntent.getService(context, 1, stopIntent, flags);
 
-        try {
-            NotificationCompat.Builder notificationBuilder = new NotificationCompat.Builder(context,
-                    notificationChannelID)
-                    .setSmallIcon(smallIcon)
-                    .setContentTitle(remark)
-                    .addAction(0, disconnectButtonName, stopPendingIntent)
-                    .setPriority(NotificationCompat.PRIORITY_LOW)
-                    .setShowWhen(false)
-                    .setOnlyAlertOnce(true)
-                    .setSilent(true)
-                    .setOngoing(true);
+        NotificationCompat.Builder notificationBuilder = new NotificationCompat.Builder(
+                context, notificationChannelID)
+                .setSmallIcon(smallIcon)
+                .setContentTitle(remark)
+                .addAction(0, disconnectButtonName, stopPendingIntent)
+                .setPriority(NotificationCompat.PRIORITY_LOW)
+                .setShowWhen(false)
+                .setOnlyAlertOnce(true)
+                .setSilent(true)
+                .setOngoing(true);
 
-            if (notificationContentPendingIntent != null) {
-                notificationBuilder.setContentIntent(notificationContentPendingIntent);
-            }
-
-            Notification notification = notificationBuilder.build();
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                context.startForeground(NOTIFICATION_ID, notification,
-                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
-            } else {
-                context.startForeground(NOTIFICATION_ID, notification);
-            }
-        } catch (Exception e) {
-            Log.w("V2rayCoreManager", "Failed to startForeground notification", e);
+        if (notificationContentPendingIntent != null) {
+            notificationBuilder.setContentIntent(notificationContentPendingIntent);
         }
+        return notificationBuilder;
+    }
+
+    private static String resolveAppName(Service context, @Nullable V2rayConfig v2rayConfig) {
+        if (v2rayConfig != null && v2rayConfig.APPLICATION_NAME != null
+                && !v2rayConfig.APPLICATION_NAME.isEmpty()) {
+            return v2rayConfig.APPLICATION_NAME;
+        }
+        if (AppConfigs.APPLICATION_NAME != null && !AppConfigs.APPLICATION_NAME.isEmpty()) {
+            return AppConfigs.APPLICATION_NAME;
+        }
+        return context.getApplicationInfo().loadLabel(context.getPackageManager()).toString();
+    }
+
+    private static String resolveRemark(String fallbackAppName, @Nullable V2rayConfig v2rayConfig) {
+        if (v2rayConfig != null && v2rayConfig.REMARK != null && !v2rayConfig.REMARK.isEmpty()) {
+            return v2rayConfig.REMARK;
+        }
+        return fallbackAppName;
+    }
+
+    private static String resolveDisconnectButtonName(@Nullable V2rayConfig v2rayConfig) {
+        if (v2rayConfig != null
+                && v2rayConfig.NOTIFICATION_DISCONNECT_BUTTON_NAME != null
+                && !v2rayConfig.NOTIFICATION_DISCONNECT_BUTTON_NAME.isEmpty()) {
+            return v2rayConfig.NOTIFICATION_DISCONNECT_BUTTON_NAME;
+        }
+        if (AppConfigs.NOTIFICATION_DISCONNECT_BUTTON_NAME != null
+                && !AppConfigs.NOTIFICATION_DISCONNECT_BUTTON_NAME.isEmpty()) {
+            return AppConfigs.NOTIFICATION_DISCONNECT_BUTTON_NAME;
+        }
+        return "DISCONNECT";
+    }
+
+    private static int resolveSmallIcon(Service context, @Nullable V2rayConfig v2rayConfig) {
+        int smallIcon = (v2rayConfig != null && v2rayConfig.APPLICATION_ICON != 0)
+                ? v2rayConfig.APPLICATION_ICON
+                : (AppConfigs.APPLICATION_ICON != 0
+                        ? AppConfigs.APPLICATION_ICON
+                        : context.getApplicationInfo().icon);
+        return smallIcon != 0 ? smallIcon : android.R.drawable.ic_lock_lock;
     }
 
     public boolean isV2rayCoreRunning() {

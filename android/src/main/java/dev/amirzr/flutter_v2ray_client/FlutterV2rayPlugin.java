@@ -36,6 +36,7 @@ import io.flutter.embedding.engine.plugins.FlutterPlugin;
 import io.flutter.embedding.engine.plugins.activity.ActivityAware;
 import io.flutter.embedding.engine.plugins.activity.ActivityPluginBinding;
 import io.flutter.plugin.common.EventChannel;
+import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
 import io.flutter.plugin.common.PluginRegistry;
 
@@ -110,14 +111,17 @@ public class FlutterV2rayPlugin implements
         }
     }
 
-    @SuppressLint("DiscouragedApi")
     @Override
     public void onAttachedToEngine(@NonNull FlutterPluginBinding binding) {
         this.appContext = binding.getApplicationContext();
         vpnControlMethod = new MethodChannel(binding.getBinaryMessenger(), "flutter_v2ray_client");
         vpnStatusEvent = new EventChannel(binding.getBinaryMessenger(), "flutter_v2ray_client/status");
+        vpnStatusEvent.setStreamHandler(createStatusStreamHandler());
+        vpnControlMethod.setMethodCallHandler(this::onMethodCall);
+    }
 
-        vpnStatusEvent.setStreamHandler(new EventChannel.StreamHandler() {
+    private EventChannel.StreamHandler createStatusStreamHandler() {
+        return new EventChannel.StreamHandler() {
             @Override
             public void onListen(Object arguments, EventChannel.EventSink events) {
                 vpnStatusSink = events;
@@ -134,144 +138,176 @@ public class FlutterV2rayPlugin implements
                 V2rayReceiver.vpnStatusSink = null;
                 unregisterStatusReceiver();
             }
-        });
+        };
+    }
 
-        vpnControlMethod.setMethodCallHandler((call, result) -> {
-            switch (call.method) {
-                case "startV2Ray": {
-                    AppConfigs.NOTIFICATION_DISCONNECT_BUTTON_NAME = call.argument("notificationDisconnectButtonName");
-                    if (Boolean.TRUE.equals(call.argument("proxy_only"))) {
-                        V2rayController.changeConnectionMode(AppConfigs.V2RAY_CONNECTION_MODES.PROXY_ONLY);
-                    } else {
-                        V2rayController.changeConnectionMode(AppConfigs.V2RAY_CONNECTION_MODES.VPN_TUN);
-                    }
-                    Object limitArg = call.argument("traffic_limit_bytes");
-                    long trafficLimitBytes = limitArg instanceof Number ? ((Number) limitArg).longValue() : 0L;
-                    ArrayList<String> blockedApps = toStringArrayList(call.argument("blocked_apps"));
-                    ArrayList<String> allowedApps = toStringArrayList(call.argument("allowed_apps"));
-                    ArrayList<String> bypassSubnets = toStringArrayList(call.argument("bypass_subnets"));
-                    Boolean excludeSelfArg = call.argument("exclude_self");
-                    boolean excludeSelf = excludeSelfArg == null || excludeSelfArg;
-                    V2rayController.StartV2ray(
-                            appContext,
-                            call.argument("remark"),
-                            call.argument("config"),
-                            blockedApps,
-                            allowedApps,
-                            excludeSelf,
-                            bypassSubnets,
-                            trafficLimitBytes);
-                    result.success(null);
-                    break;
-                }
-                case "stopV2Ray":
-                    V2rayController.StopV2ray(appContext);
-                    result.success(null);
-                    break;
-                case "initializeV2Ray": {
-                    String iconResourceName = call.argument("notificationIconResourceName");
-                    String iconResourceType = call.argument("notificationIconResourceType");
-                    int iconResId = (iconResourceName != null && iconResourceType != null)
-                            ? appContext.getResources().getIdentifier(
-                                    iconResourceName, iconResourceType, appContext.getPackageName())
-                            : 0;
-                    V2rayController.init(appContext, iconResId, "Flutter V2ray");
-                    result.success(null);
-                    break;
-                }
-                case "getServerDelay": {
-                    final String configArg = call.argument("config");
-                    final String urlArg = call.argument("url");
-                    executor.submit(() -> {
-                        long delay;
-                        try {
-                            delay = V2rayController.getV2rayServerDelay(configArg, urlArg);
-                        } catch (Exception e) {
-                            delay = -1L;
-                        }
-                        final long finalDelay = delay;
-                        mainHandler.post(() -> result.success(finalDelay));
-                    });
-                    break;
-                }
-                case "getConnectedServerDelay": {
-                    final String urlArg = call.argument("url");
-                    executor.submit(() -> {
-                        long delay;
-                        try {
-                            AppConfigs.DELAY_URL = urlArg;
-                            delay = V2rayController.getConnectedV2rayServerDelay(appContext, urlArg);
-                        } catch (Exception e) {
-                            delay = -1L;
-                        }
-                        final long finalDelay = delay;
-                        mainHandler.post(() -> result.success(finalDelay));
-                    });
-                    break;
-                }
-                case "getCoreVersion":
-                    result.success(V2rayController.getCoreVersion());
-                    break;
-                case "getServiceState": {
-                    boolean running = V2rayController.isServiceRunning(appContext);
-                    JSONObject lastStop = running ? null : V2rayCoreManager.readLastStop(appContext);
-                    HashMap<String, Object> state = new HashMap<>();
-                    state.put("running", running);
-                    state.put("stopReason", lastStop != null ? lastStop.optString("stopReason", "") : "");
-                    state.put("upload", lastStop != null ? lastStop.optLong("upload", 0L) : 0L);
-                    state.put("download", lastStop != null ? lastStop.optLong("download", 0L) : 0L);
-                    state.put("stoppedAt", lastStop != null ? lastStop.optLong("stoppedAt", 0L) : 0L);
-                    result.success(state);
-                    break;
-                }
-                case "requestPermission":
-                    if (activity == null) {
-                        result.error("NO_ACTIVITY", "Activity is not available for permission request", null);
-                        return;
-                    }
-                    if (pendingResult != null) {
-                        result.error("ALREADY_ACTIVE", "A permission request is already running", null);
-                        return;
-                    }
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
-                            && ActivityCompat.checkSelfPermission(activity,
-                                    Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                        pendingResult = result;
-                        ActivityCompat.requestPermissions(activity,
-                                new String[] { Manifest.permission.POST_NOTIFICATIONS },
-                                REQUEST_CODE_POST_NOTIFICATIONS);
-                        return;
-                    }
-                    requestVpnPermission(result);
-                    break;
-                case "getLogs":
-                    executor.submit(() -> {
-                        try {
-                            String packageName = appContext.getPackageName();
-                            List<String> logs = LogcatManager.getInstance().getLogs(packageName);
-                            mainHandler.post(() -> result.success(logs));
-                        } catch (Exception e) {
-                            Log.e("FlutterV2rayPlugin", "Failed to get logs", e);
-                            final String msg = "Failed to retrieve logs: " + e.getMessage();
-                            mainHandler.post(() -> result.error("LOG_ERROR", msg, null));
-                        }
-                    });
-                    break;
-                case "clearLogs":
-                    executor.submit(() -> {
-                        try {
-                            boolean success = LogcatManager.getInstance().clearLogs();
-                            mainHandler.post(() -> result.success(success));
-                        } catch (Exception e) {
-                            Log.e("FlutterV2rayPlugin", "Failed to clear logs", e);
-                            final String msg = "Failed to clear logs: " + e.getMessage();
-                            mainHandler.post(() -> result.error("LOG_ERROR", msg, null));
-                        }
-                    });
-                    break;
-                default:
-                    result.notImplemented();
-                    break;
+    private void onMethodCall(@NonNull MethodCall call, @NonNull MethodChannel.Result result) {
+        switch (call.method) {
+            case "startV2Ray":
+                handleStartV2Ray(call, result);
+                break;
+            case "stopV2Ray":
+                handleStopV2Ray(result);
+                break;
+            case "initializeV2Ray":
+                handleInitializeV2Ray(call, result);
+                break;
+            case "getServerDelay":
+                handleGetServerDelay(call, result);
+                break;
+            case "getConnectedServerDelay":
+                handleGetConnectedServerDelay(call, result);
+                break;
+            case "getCoreVersion":
+                result.success(V2rayController.getCoreVersion());
+                break;
+            case "getServiceState":
+                handleGetServiceState(result);
+                break;
+            case "requestPermission":
+                handleRequestPermission(result);
+                break;
+            case "getLogs":
+                handleGetLogs(result);
+                break;
+            case "clearLogs":
+                handleClearLogs(result);
+                break;
+            default:
+                result.notImplemented();
+                break;
+        }
+    }
+
+    private void handleStartV2Ray(@NonNull MethodCall call, @NonNull MethodChannel.Result result) {
+        AppConfigs.NOTIFICATION_DISCONNECT_BUTTON_NAME = call.argument("notificationDisconnectButtonName");
+        if (Boolean.TRUE.equals(call.argument("proxy_only"))) {
+            V2rayController.changeConnectionMode(AppConfigs.V2RAY_CONNECTION_MODES.PROXY_ONLY);
+        } else {
+            V2rayController.changeConnectionMode(AppConfigs.V2RAY_CONNECTION_MODES.VPN_TUN);
+        }
+        Object limitArg = call.argument("traffic_limit_bytes");
+        long trafficLimitBytes = limitArg instanceof Number ? ((Number) limitArg).longValue() : 0L;
+        ArrayList<String> blockedApps = toStringArrayList(call.argument("blocked_apps"));
+        ArrayList<String> allowedApps = toStringArrayList(call.argument("allowed_apps"));
+        ArrayList<String> bypassSubnets = toStringArrayList(call.argument("bypass_subnets"));
+        Boolean excludeSelfArg = call.argument("exclude_self");
+        boolean excludeSelf = excludeSelfArg == null || excludeSelfArg;
+        V2rayController.StartV2ray(
+                appContext,
+                call.argument("remark"),
+                call.argument("config"),
+                blockedApps,
+                allowedApps,
+                excludeSelf,
+                bypassSubnets,
+                trafficLimitBytes);
+        result.success(null);
+    }
+
+    private void handleStopV2Ray(@NonNull MethodChannel.Result result) {
+        V2rayController.StopV2ray(appContext);
+        result.success(null);
+    }
+
+    @SuppressLint("DiscouragedApi")
+    private void handleInitializeV2Ray(@NonNull MethodCall call, @NonNull MethodChannel.Result result) {
+        String iconResourceName = call.argument("notificationIconResourceName");
+        String iconResourceType = call.argument("notificationIconResourceType");
+        int iconResId = (iconResourceName != null && iconResourceType != null)
+                ? appContext.getResources().getIdentifier(
+                        iconResourceName, iconResourceType, appContext.getPackageName())
+                : 0;
+        V2rayController.init(appContext, iconResId, "Flutter V2ray");
+        result.success(null);
+    }
+
+    private void handleGetServerDelay(@NonNull MethodCall call, @NonNull MethodChannel.Result result) {
+        final String configArg = call.argument("config");
+        final String urlArg = call.argument("url");
+        executor.submit(() -> {
+            long delay;
+            try {
+                delay = V2rayController.getV2rayServerDelay(configArg, urlArg);
+            } catch (Exception e) {
+                delay = -1L;
+            }
+            final long finalDelay = delay;
+            mainHandler.post(() -> result.success(finalDelay));
+        });
+    }
+
+    private void handleGetConnectedServerDelay(@NonNull MethodCall call, @NonNull MethodChannel.Result result) {
+        final String urlArg = call.argument("url");
+        executor.submit(() -> {
+            long delay;
+            try {
+                AppConfigs.DELAY_URL = urlArg;
+                delay = V2rayController.getConnectedV2rayServerDelay(appContext, urlArg);
+            } catch (Exception e) {
+                delay = -1L;
+            }
+            final long finalDelay = delay;
+            mainHandler.post(() -> result.success(finalDelay));
+        });
+    }
+
+    private void handleGetServiceState(@NonNull MethodChannel.Result result) {
+        boolean running = V2rayController.isServiceRunning(appContext);
+        JSONObject lastStop = running ? null : V2rayCoreManager.readLastStop(appContext);
+        HashMap<String, Object> state = new HashMap<>();
+        state.put("running", running);
+        state.put("stopReason", lastStop != null ? lastStop.optString("stopReason", "") : "");
+        state.put("upload", lastStop != null ? lastStop.optLong("upload", 0L) : 0L);
+        state.put("download", lastStop != null ? lastStop.optLong("download", 0L) : 0L);
+        state.put("stoppedAt", lastStop != null ? lastStop.optLong("stoppedAt", 0L) : 0L);
+        result.success(state);
+    }
+
+    private void handleRequestPermission(@NonNull MethodChannel.Result result) {
+        if (activity == null) {
+            result.error("NO_ACTIVITY", "Activity is not available for permission request", null);
+            return;
+        }
+        if (pendingResult != null) {
+            result.error("ALREADY_ACTIVE", "A permission request is already running", null);
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+                && ActivityCompat.checkSelfPermission(activity,
+                        Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            pendingResult = result;
+            ActivityCompat.requestPermissions(activity,
+                    new String[] { Manifest.permission.POST_NOTIFICATIONS },
+                    REQUEST_CODE_POST_NOTIFICATIONS);
+            return;
+        }
+        requestVpnPermission(result);
+    }
+
+    private void handleGetLogs(@NonNull MethodChannel.Result result) {
+        executor.submit(() -> {
+            try {
+                String packageName = appContext.getPackageName();
+                List<String> logs = LogcatManager.getInstance().getLogs(packageName);
+                mainHandler.post(() -> result.success(logs));
+            } catch (Exception e) {
+                Log.e("FlutterV2rayPlugin", "Failed to get logs", e);
+                final String msg = "Failed to retrieve logs: " + e.getMessage();
+                mainHandler.post(() -> result.error("LOG_ERROR", msg, null));
+            }
+        });
+    }
+
+    private void handleClearLogs(@NonNull MethodChannel.Result result) {
+        executor.submit(() -> {
+            try {
+                boolean success = LogcatManager.getInstance().clearLogs();
+                mainHandler.post(() -> result.success(success));
+            } catch (Exception e) {
+                Log.e("FlutterV2rayPlugin", "Failed to clear logs", e);
+                final String msg = "Failed to clear logs: " + e.getMessage();
+                mainHandler.post(() -> result.error("LOG_ERROR", msg, null));
             }
         });
     }

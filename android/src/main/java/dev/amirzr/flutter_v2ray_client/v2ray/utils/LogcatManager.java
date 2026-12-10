@@ -67,7 +67,9 @@ public class LogcatManager {
                 commandSet.add(packageName + ":*");
             }
 
-            process = Runtime.getRuntime().exec(commandSet.toArray(new String[0]));
+            process = new ProcessBuilder(new ArrayList<>(commandSet))
+                    .redirectErrorStream(true)
+                    .start();
             try (BufferedReader bufferedReader = new BufferedReader(
                     new InputStreamReader(process.getInputStream()))) {
                 String line;
@@ -114,7 +116,9 @@ public class LogcatManager {
             commandSet.add("logcat");
             commandSet.add("-c"); // Clear logcat buffer
 
-            process = Runtime.getRuntime().exec(commandSet.toArray(new String[0]));
+            process = new ProcessBuilder(new ArrayList<>(commandSet))
+                    .redirectErrorStream(true)
+                    .start();
             process.waitFor();
 
             // Clear internal buffer
@@ -123,7 +127,11 @@ public class LogcatManager {
             }
 
             return true;
-        } catch (IOException | InterruptedException e) {
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            Log.e(TAG, "Failed to clear logcat", e);
+            return false;
+        } catch (IOException e) {
             Log.e(TAG, "Failed to clear logcat", e);
             return false;
         } finally {

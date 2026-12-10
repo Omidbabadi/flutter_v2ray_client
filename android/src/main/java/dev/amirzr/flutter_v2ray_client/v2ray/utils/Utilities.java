@@ -7,6 +7,7 @@ import android.util.Log;
 import dev.amirzr.flutter_v2ray_client.v2ray.core.V2rayCoreManager;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
@@ -231,66 +232,76 @@ public class Utilities {
         v2rayConfig.NOTIFICATION_DISCONNECT_BUTTON_NAME = AppConfigs.NOTIFICATION_DISCONNECT_BUTTON_NAME;
         config = stripRemovedTlsOptions(config);
         try {
-            JSONObject config_json = new JSONObject(config);
-            JSONArray inbounds = config_json.optJSONArray("inbounds");
-            if (inbounds != null) {
-                for (int i = 0; i < inbounds.length(); i++) {
-                    JSONObject inbound = inbounds.optJSONObject(i);
-                    if (inbound == null) {
-                        continue;
-                    }
-                    String proto = inbound.optString("protocol", "");
-                    if ("socks".equals(proto) && inbound.has("port")) {
-                        v2rayConfig.LOCAL_SOCKS5_PORT = inbound.optInt("port", v2rayConfig.LOCAL_SOCKS5_PORT);
-                    } else if ("http".equals(proto) && inbound.has("port")) {
-                        v2rayConfig.LOCAL_HTTP_PORT = inbound.optInt("port", v2rayConfig.LOCAL_HTTP_PORT);
-                    }
-                }
-            } else {
-                Log.w(V2rayCoreManager.class.getSimpleName(),
-                        "parseV2rayJsonFile warn => no inbounds array found; continuing.");
-            }
-
-            extractServerAddressAndPort(config_json, v2rayConfig);
-
-            try {
-                if (config_json.has("policy")) {
-                    config_json.remove("policy");
-                }
-                if (config_json.has("stats")) {
-                    config_json.remove("stats");
-                }
-            } catch (Exception ignore_error) {
-                // ignore
-            }
-            if (AppConfigs.ENABLE_TRAFFIC_AND_SPEED_STATICS) {
-                try {
-                    JSONObject policy = new JSONObject();
-                    JSONObject levels = new JSONObject();
-                    levels.put("8", new JSONObject()
-                            .put("connIdle", 300)
-                            .put("downlinkOnly", 1)
-                            .put("handshake", 4)
-                            .put("uplinkOnly", 1));
-                    JSONObject system = new JSONObject()
-                            .put("statsOutboundUplink", true)
-                            .put("statsOutboundDownlink", true);
-                    policy.put("levels", levels);
-                    policy.put("system", system);
-                    config_json.put("policy", policy);
-                    config_json.put("stats", new JSONObject());
-                    config = config_json.toString();
-                    v2rayConfig.ENABLE_TRAFFIC_STATICS = true;
-                } catch (Exception e) {
-                    // ignore
-                }
-            }
+            JSONObject configJson = new JSONObject(config);
+            extractLocalPorts(configJson, v2rayConfig);
+            extractServerAddressAndPort(configJson, v2rayConfig);
+            config = ensureStatsAndApi(configJson, config, v2rayConfig);
         } catch (Exception e) {
             Log.e(Utilities.class.getName(), "parseV2rayJsonFile failed => ", e);
             return null;
         }
         v2rayConfig.V2RAY_FULL_JSON_CONFIG = config;
         return v2rayConfig;
+    }
+
+    private static void extractLocalPorts(JSONObject configJson, V2rayConfig target) {
+        JSONArray inbounds = configJson.optJSONArray("inbounds");
+        if (inbounds == null) {
+            Log.w(V2rayCoreManager.class.getSimpleName(),
+                    "parseV2rayJsonFile warn => no inbounds array found; continuing.");
+            return;
+        }
+        for (int i = 0; i < inbounds.length(); i++) {
+            JSONObject inbound = inbounds.optJSONObject(i);
+            if (inbound == null || !inbound.has("port")) {
+                continue;
+            }
+            String proto = inbound.optString("protocol", "");
+            if ("socks".equals(proto)) {
+                target.LOCAL_SOCKS5_PORT = inbound.optInt("port", target.LOCAL_SOCKS5_PORT);
+            } else if ("http".equals(proto)) {
+                target.LOCAL_HTTP_PORT = inbound.optInt("port", target.LOCAL_HTTP_PORT);
+            }
+        }
+    }
+
+    private static String ensureStatsAndApi(
+            JSONObject configJson,
+            String fallbackConfig,
+            V2rayConfig target) {
+        try {
+            if (configJson.has("policy")) {
+                configJson.remove("policy");
+            }
+            if (configJson.has("stats")) {
+                configJson.remove("stats");
+            }
+        } catch (Exception ignored) {
+            // ignore
+        }
+        if (!AppConfigs.ENABLE_TRAFFIC_AND_SPEED_STATICS) {
+            return fallbackConfig;
+        }
+        try {
+            JSONObject policy = new JSONObject();
+            JSONObject levels = new JSONObject();
+            levels.put("8", new JSONObject()
+                    .put("connIdle", 300)
+                    .put("downlinkOnly", 1)
+                    .put("handshake", 4)
+                    .put("uplinkOnly", 1));
+            JSONObject system = new JSONObject()
+                    .put("statsOutboundUplink", true)
+                    .put("statsOutboundDownlink", true);
+            policy.put("levels", levels);
+            policy.put("system", system);
+            configJson.put("policy", policy);
+            configJson.put("stats", new JSONObject());
+            target.ENABLE_TRAFFIC_STATICS = true;
+            return configJson.toString();
+        } catch (Exception ignored) {
+            return fallbackConfig;
+        }
     }
 
     private static void extractServerAddressAndPort(JSONObject configJson, V2rayConfig target) {
@@ -375,177 +386,212 @@ public class Utilities {
         }
         try {
             JSONObject json = new JSONObject(config);
-            JSONArray inbounds = json.optJSONArray("inbounds");
-            if (inbounds == null) {
-                inbounds = new JSONArray();
-                json.put("inbounds", inbounds);
-            }
-            boolean hasTun = false;
-            String tunTag = "tun";
-            for (int i = 0; i < inbounds.length(); i++) {
-                JSONObject inbound = inbounds.optJSONObject(i);
-                if (inbound != null && "tun".equalsIgnoreCase(inbound.optString("protocol", ""))) {
-                    hasTun = true;
-                    String existingTag = inbound.optString("tag", "");
-                    if (!existingTag.isEmpty()) {
-                        tunTag = existingTag;
-                    } else {
-                        inbound.put("tag", tunTag);
-                    }
-                    JSONObject settings = inbound.optJSONObject("settings");
-                    if (settings == null) {
-                        settings = new JSONObject();
-                        inbound.put("settings", settings);
-                    }
-                    settings.put("MTU", mtu);
-                    JSONObject sniffing = inbound.optJSONObject("sniffing");
-                    if (sniffing == null) {
-                        sniffing = new JSONObject();
-                        inbound.put("sniffing", sniffing);
-                    }
-                    sniffing.put("enabled", true);
-                    if (!sniffing.has("destOverride") || sniffing.isNull("destOverride")) {
-                        sniffing.put("destOverride", new JSONArray()
-                                .put("http")
-                                .put("tls")
-                                .put("quic"));
-                    }
-                    break;
-                }
-            }
-            if (!hasTun) {
-                JSONObject tunInbound = new JSONObject();
-                tunInbound.put("tag", tunTag);
-                tunInbound.put("protocol", "tun");
-                tunInbound.put("settings", new JSONObject()
-                        .put("name", "xray0")
-                        .put("MTU", mtu)
-                        .put("userLevel", 8));
-                tunInbound.put("sniffing", new JSONObject()
-                        .put("enabled", true)
-                        .put("destOverride", new JSONArray()
-                                .put("http")
-                                .put("tls")
-                                .put("quic")));
-                inbounds.put(tunInbound);
-            }
-
-            // Prefer IPv4 and keep DNS working under VPN.
-            JSONObject dns = json.optJSONObject("dns");
-            if (dns == null) {
-                dns = new JSONObject();
-                json.put("dns", dns);
-            }
-            // A config that ships its own DNS servers (fakedns, DoH, split DNS...)
-            // keeps its own servers and queryStrategy instead of being overwritten.
-            final boolean userDefinedDns = dns.has("servers")
-                    && !dns.isNull("servers")
-                    && dns.optJSONArray("servers") != null
-                    && dns.optJSONArray("servers").length() > 0;
-            if (!userDefinedDns) {
-                if (!dns.has("queryStrategy") || dns.isNull("queryStrategy")) {
-                    dns.put("queryStrategy", "UseIPv4");
-                }
-                dns.put("servers", new JSONArray()
-                        .put("1.1.1.1")
-                        .put("8.8.8.8"));
-            }
-
-            JSONObject routing = json.optJSONObject("routing");
-            if (routing == null) {
-                routing = new JSONObject();
-                json.put("routing", routing);
-            }
-            if (!routing.has("domainStrategy") || routing.isNull("domainStrategy")) {
-                routing.put("domainStrategy", "AsIs");
-            }
-            JSONArray rules = routing.optJSONArray("rules");
-            if (rules == null) {
-                rules = new JSONArray();
-                routing.put("rules", rules);
-            }
-            // DNS routing, modelled on v2rayNG. Never send port 53/853 or the
-            // public resolver IPs `direct`: on a filtered network every lookup
-            // then fails ("unknown host") while apps that connect to hardcoded
-            // IPs keep working.
-            //  1. Raw DNS from apps (UDP/TCP 53 on the tun inbound) is handed to
-            //     the core's DNS module through a `dns` outbound.
-            //  2. The DNS module's own upstream queries go out through the primary proxy outbound.
-            if (!dns.has("tag") || dns.isNull("tag") || dns.optString("tag", "").isEmpty()) {
-                dns.put("tag", "dns");
-            }
-            final String dnsTag = dns.optString("tag", "dns");
-
-            JSONArray outbounds = json.optJSONArray("outbounds");
-            if (outbounds == null) {
-                outbounds = new JSONArray();
-                json.put("outbounds", outbounds);
-            }
-            String dnsOutboundTag = "dns-out";
-            boolean hasDnsOutbound = false;
-            for (int i = 0; i < outbounds.length(); i++) {
-                JSONObject outbound = outbounds.optJSONObject(i);
-                if (outbound != null && "dns".equals(outbound.optString("protocol"))) {
-                    hasDnsOutbound = true;
-                    String existingDnsOutTag = outbound.optString("tag", "");
-                    if (!existingDnsOutTag.isEmpty()) {
-                        dnsOutboundTag = existingDnsOutTag;
-                    }
-                    break;
-                }
-            }
-            if (!hasDnsOutbound) {
-                outbounds.put(new JSONObject()
-                        .put("tag", dnsOutboundTag)
-                        .put("protocol", "dns"));
-            }
-
-            final String primaryOutboundTag = extractPrimaryOutboundTag(json);
-
-            boolean hasPortHijack = false;
-            boolean hasDnsModuleRule = false;
-            for (int i = 0; i < rules.length(); i++) {
-                JSONObject rule = rules.optJSONObject(i);
-                if (rule == null) {
-                    continue;
-                }
-                if (dnsOutboundTag.equals(rule.optString("outboundTag"))) {
-                    hasPortHijack = true;
-                }
-                JSONArray inTags = rule.optJSONArray("inboundTag");
-                if (inTags != null) {
-                    for (int j = 0; j < inTags.length(); j++) {
-                        if (dnsTag.equals(inTags.optString(j))) {
-                            hasDnsModuleRule = true;
-                        }
-                    }
-                }
-            }
-            JSONArray newRules = new JSONArray();
-            if (!hasPortHijack) {
-                newRules.put(new JSONObject()
-                        .put("type", "field")
-                        .put("inboundTag", new JSONArray().put(tunTag))
-                        .put("port", "53")
-                        .put("outboundTag", dnsOutboundTag));
-            }
-            if (!hasDnsModuleRule) {
-                newRules.put(new JSONObject()
-                        .put("type", "field")
-                        .put("inboundTag", new JSONArray().put(dnsTag))
-                        .put("outboundTag", primaryOutboundTag));
-            }
-            if (newRules.length() > 0) {
-                for (int i = 0; i < rules.length(); i++) {
-                    newRules.put(rules.get(i));
-                }
-                routing.put("rules", newRules);
-            }
-
+            String tunTag = ensureTunInboundEntry(json, mtu);
+            String dnsTag = ensureDnsConfig(json);
+            String dnsOutboundTag = ensureDnsOutbound(json);
+            String primaryOutboundTag = ensureProxyOutboundTag(json);
+            ensureTunAndRoutingRules(json, tunTag, dnsTag, dnsOutboundTag, primaryOutboundTag);
             return json.toString();
         } catch (Exception e) {
             Log.e(Utilities.class.getName(), "ensureTunInbound failed", e);
             return config;
         }
+    }
+
+    private static String ensureTunInboundEntry(JSONObject json, int mtu) throws JSONException {
+        JSONArray inbounds = json.optJSONArray("inbounds");
+        if (inbounds == null) {
+            inbounds = new JSONArray();
+            json.put("inbounds", inbounds);
+        }
+        for (int i = 0; i < inbounds.length(); i++) {
+            JSONObject inbound = inbounds.optJSONObject(i);
+            if (inbound != null && "tun".equalsIgnoreCase(inbound.optString("protocol", ""))) {
+                return configureExistingTunInbound(inbound, mtu);
+            }
+        }
+        String tunTag = "tun";
+        inbounds.put(createDefaultTunInbound(tunTag, mtu));
+        return tunTag;
+    }
+
+    private static String configureExistingTunInbound(JSONObject inbound, int mtu) throws JSONException {
+        String existingTag = inbound.optString("tag", "");
+        String tunTag = existingTag.isEmpty() ? "tun" : existingTag;
+        if (existingTag.isEmpty()) {
+            inbound.put("tag", tunTag);
+        }
+        JSONObject settings = inbound.optJSONObject("settings");
+        if (settings == null) {
+            settings = new JSONObject();
+            inbound.put("settings", settings);
+        }
+        settings.put("MTU", mtu);
+
+        JSONObject sniffing = inbound.optJSONObject("sniffing");
+        if (sniffing == null) {
+            sniffing = new JSONObject();
+            inbound.put("sniffing", sniffing);
+        }
+        sniffing.put("enabled", true);
+        if (!sniffing.has("destOverride") || sniffing.isNull("destOverride")) {
+            sniffing.put("destOverride", new JSONArray()
+                    .put("http")
+                    .put("tls")
+                    .put("quic"));
+        }
+        return tunTag;
+    }
+
+    private static JSONObject createDefaultTunInbound(String tunTag, int mtu) throws JSONException {
+        JSONObject tunInbound = new JSONObject();
+        tunInbound.put("tag", tunTag);
+        tunInbound.put("protocol", "tun");
+        tunInbound.put("settings", new JSONObject()
+                .put("name", "xray0")
+                .put("MTU", mtu)
+                .put("userLevel", 8));
+        tunInbound.put("sniffing", new JSONObject()
+                .put("enabled", true)
+                .put("destOverride", new JSONArray()
+                        .put("http")
+                        .put("tls")
+                        .put("quic")));
+        return tunInbound;
+    }
+
+    private static String ensureDnsConfig(JSONObject json) throws JSONException {
+        // Prefer IPv4 and keep DNS working under VPN.
+        JSONObject dns = json.optJSONObject("dns");
+        if (dns == null) {
+            dns = new JSONObject();
+            json.put("dns", dns);
+        }
+        // A config that ships its own DNS servers (fakedns, DoH, split DNS...)
+        // keeps its own servers and queryStrategy instead of being overwritten.
+        JSONArray existingServers = dns.optJSONArray("servers");
+        final boolean userDefinedDns = existingServers != null && existingServers.length() > 0;
+        if (!userDefinedDns) {
+            if (!dns.has("queryStrategy") || dns.isNull("queryStrategy")) {
+                dns.put("queryStrategy", "UseIPv4");
+            }
+            dns.put("servers", new JSONArray()
+                    .put("1.1.1.1")
+                    .put("8.8.8.8"));
+        }
+        if (!dns.has("tag") || dns.isNull("tag") || dns.optString("tag", "").isEmpty()) {
+            dns.put("tag", "dns");
+        }
+        return dns.optString("tag", "dns");
+    }
+
+    private static String ensureDnsOutbound(JSONObject json) throws JSONException {
+        JSONArray outbounds = json.optJSONArray("outbounds");
+        if (outbounds == null) {
+            outbounds = new JSONArray();
+            json.put("outbounds", outbounds);
+        }
+        for (int i = 0; i < outbounds.length(); i++) {
+            JSONObject outbound = outbounds.optJSONObject(i);
+            if (outbound != null && "dns".equals(outbound.optString("protocol"))) {
+                String existingDnsOutTag = outbound.optString("tag", "");
+                return existingDnsOutTag.isEmpty() ? "dns-out" : existingDnsOutTag;
+            }
+        }
+        outbounds.put(new JSONObject()
+                .put("tag", "dns-out")
+                .put("protocol", "dns"));
+        return "dns-out";
+    }
+
+    private static String ensureProxyOutboundTag(JSONObject json) {
+        return extractPrimaryOutboundTag(json);
+    }
+
+    private static void ensureTunAndRoutingRules(
+            JSONObject json,
+            String tunTag,
+            String dnsTag,
+            String dnsOutboundTag,
+            String primaryOutboundTag) throws JSONException {
+        JSONObject routing = json.optJSONObject("routing");
+        if (routing == null) {
+            routing = new JSONObject();
+            json.put("routing", routing);
+        }
+        if (!routing.has("domainStrategy") || routing.isNull("domainStrategy")) {
+            routing.put("domainStrategy", "AsIs");
+        }
+        JSONArray rules = routing.optJSONArray("rules");
+        if (rules == null) {
+            rules = new JSONArray();
+            routing.put("rules", rules);
+        }
+        // DNS routing, modelled on v2rayNG. Never send port 53/853 or the
+        // public resolver IPs `direct`: on a filtered network every lookup
+        // then fails ("unknown host") while apps that connect to hardcoded
+        // IPs keep working.
+        //  1. Raw DNS from apps (UDP/TCP 53 on the tun inbound) is handed to
+        //     the core's DNS module through a `dns` outbound.
+        //  2. The DNS module's own upstream queries go out through the primary proxy outbound.
+        boolean hasPortHijack = false;
+        boolean hasDnsModuleRule = false;
+        for (int i = 0; i < rules.length(); i++) {
+            JSONObject rule = rules.optJSONObject(i);
+            if (rule == null) {
+                continue;
+            }
+            if (dnsOutboundTag.equals(rule.optString("outboundTag"))) {
+                hasPortHijack = true;
+            }
+            if (ruleHasInboundTag(rule, dnsTag)) {
+                hasDnsModuleRule = true;
+            }
+        }
+        JSONArray newRules = buildMissingDnsRules(
+                tunTag, dnsTag, dnsOutboundTag, primaryOutboundTag, hasPortHijack, hasDnsModuleRule);
+        if (newRules.length() > 0) {
+            for (int i = 0; i < rules.length(); i++) {
+                newRules.put(rules.get(i));
+            }
+            routing.put("rules", newRules);
+        }
+    }
+
+    private static boolean ruleHasInboundTag(JSONObject rule, String targetTag) {
+        JSONArray inTags = rule.optJSONArray("inboundTag");
+        if (inTags == null) {
+            return false;
+        }
+        for (int j = 0; j < inTags.length(); j++) {
+            if (targetTag.equals(inTags.optString(j))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static JSONArray buildMissingDnsRules(
+            String tunTag,
+            String dnsTag,
+            String dnsOutboundTag,
+            String primaryOutboundTag,
+            boolean hasPortHijack,
+            boolean hasDnsModuleRule) throws JSONException {
+        JSONArray newRules = new JSONArray();
+        if (!hasPortHijack) {
+            newRules.put(new JSONObject()
+                    .put("type", "field")
+                    .put("inboundTag", new JSONArray().put(tunTag))
+                    .put("port", "53")
+                    .put("outboundTag", dnsOutboundTag));
+        }
+        if (!hasDnsModuleRule) {
+            newRules.put(new JSONObject()
+                    .put("type", "field")
+                    .put("inboundTag", new JSONArray().put(dnsTag))
+                    .put("outboundTag", primaryOutboundTag));
+        }
+        return newRules;
     }
 }

@@ -12,9 +12,6 @@ homepage: https://github.com/amir-zr/flutter_v2ray_client
 repository: https://github.com/amir-zr/flutter_v2ray_client
 issue_tracker: https://github.com/amir-zr/flutter_v2ray_client/issues
 
-funding:
-  - https://nowpayments.io/donation?api_key=1194fbf5-0420-4156-bc86-2d49033517c5
-
 environment:
   sdk: ">=3.1.0 <4.0.0"
   flutter: ">=3.16.0"

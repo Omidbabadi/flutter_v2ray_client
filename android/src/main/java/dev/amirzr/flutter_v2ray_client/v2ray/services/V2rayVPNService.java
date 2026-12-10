@@ -39,13 +39,7 @@ public class V2rayVPNService extends VpnService implements V2rayServicesListener
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        V2rayConfig incomingConfig = null;
-        if (intent != null) {
-            try {
-                incomingConfig = (V2rayConfig) intent.getSerializableExtra("V2RAY_CONFIG");
-            } catch (Exception ignored) {
-            }
-        }
+        V2rayConfig incomingConfig = extractIncomingConfig(intent);
         // Always enter foreground immediately so Android 8+/14+ never throws
         // ForegroundServiceDidNotStartInTimeException, even if POST_NOTIFICATIONS is denied.
         V2rayCoreManager.getInstance().startForegroundImmediately(
@@ -59,73 +53,97 @@ public class V2rayVPNService extends VpnService implements V2rayServicesListener
 
         AppConfigs.V2RAY_SERVICE_COMMANDS startCommand = (AppConfigs.V2RAY_SERVICE_COMMANDS) intent
                 .getSerializableExtra("COMMAND");
-
         if (startCommand == null) {
             Log.w("V2rayVPNService", "No command found in intent, stopping service");
             stopAllProcess();
             return START_NOT_STICKY;
         }
 
-        if (startCommand.equals(AppConfigs.V2RAY_SERVICE_COMMANDS.START_SERVICE)) {
-            v2rayConfig = incomingConfig;
-            if (v2rayConfig == null) {
-                Log.w("V2rayVPNService", "V2RAY_CONFIG is null, cannot start service");
+        switch (startCommand) {
+            case START_SERVICE:
+                return handleStartServiceCommand(incomingConfig);
+            case STOP_SERVICE:
+                return handleStopServiceCommand();
+            case MEASURE_DELAY:
+                return handleMeasureDelayCommand(intent);
+            default:
+                Log.w("V2rayVPNService", "Unknown command received, stopping service");
                 stopAllProcess();
                 return START_NOT_STICKY;
-            }
-            V2rayCoreManager.getInstance().attachListener(this);
-            if (V2rayCoreManager.getInstance().isV2rayCoreRunning()) {
-                V2rayCoreManager.getInstance().stopCore(true);
-            }
+        }
+    }
 
-            // 1) Establish VpnService TUN first (v2rayNG order).
-            if (!establishVpnInterface()) {
-                Log.e("V2rayVPNService", "Failed to establish VPN interface");
-                stopAllProcess();
-                return START_NOT_STICKY;
-            }
+    private V2rayConfig extractIncomingConfig(Intent intent) {
+        if (intent == null) {
+            return null;
+        }
+        try {
+            return (V2rayConfig) intent.getSerializableExtra("V2RAY_CONFIG");
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
 
-            // 2) Inject tun inbound and start core with FD.
-            try {
-                v2rayConfig.V2RAY_FULL_JSON_CONFIG = Utilities.ensureTunInbound(
-                        v2rayConfig.V2RAY_FULL_JSON_CONFIG, VPN_MTU);
-                int tunFd = mInterface.getFd();
-                Log.i("V2rayVPNService", "Starting core with native tunFd=" + tunFd);
-                if (!V2rayCoreManager.getInstance().startCore(v2rayConfig, tunFd)) {
-                    Log.e("V2rayVPNService", "Failed to start v2ray core with tunFd");
-                    stopAllProcess();
-                    return START_NOT_STICKY;
-                }
-                Log.i("V2rayVPNService", "onStartCommand success => native TUN core started.");
-            } catch (Exception e) {
-                Log.e("V2rayVPNService", "Failed to start native TUN core", e);
-                stopAllProcess();
-                return START_NOT_STICKY;
-            }
-        } else if (startCommand.equals(AppConfigs.V2RAY_SERVICE_COMMANDS.STOP_SERVICE)) {
-            V2rayCoreManager.getInstance().stopCore(false);
-            AppConfigs.V2RAY_CONFIG = null;
-            stopAllProcess();
-            return START_NOT_STICKY;
-        } else if (startCommand.equals(AppConfigs.V2RAY_SERVICE_COMMANDS.MEASURE_DELAY)) {
-            final String delayUrl = intent.getStringExtra("DELAY_URL");
-            new Thread(() -> {
-                try {
-                    String packageName = getPackageName();
-                    Intent sendB = new Intent(packageName + ".CONNECTED_V2RAY_SERVER_DELAY");
-                    sendB.setPackage(packageName);
-                    sendB.putExtra("DELAY",
-                            String.valueOf(V2rayCoreManager.getInstance().getConnectedV2rayServerDelay(delayUrl)));
-                    sendBroadcast(sendB);
-                } catch (Exception e) {
-                    Log.w("V2rayVPNService", "Failed to send delay broadcast", e);
-                }
-            }, "MEASURE_CONNECTED_V2RAY_SERVER_DELAY").start();
-        } else {
-            Log.w("V2rayVPNService", "Unknown command received, stopping service");
+    private int handleStartServiceCommand(V2rayConfig incomingConfig) {
+        v2rayConfig = incomingConfig;
+        if (v2rayConfig == null) {
+            Log.w("V2rayVPNService", "V2RAY_CONFIG is null, cannot start service");
             stopAllProcess();
             return START_NOT_STICKY;
         }
+        V2rayCoreManager.getInstance().attachListener(this);
+        if (V2rayCoreManager.getInstance().isV2rayCoreRunning()) {
+            V2rayCoreManager.getInstance().stopCore(true);
+        }
+
+        // 1) Establish VpnService TUN first (v2rayNG order).
+        if (!establishVpnInterface()) {
+            Log.e("V2rayVPNService", "Failed to establish VPN interface");
+            stopAllProcess();
+            return START_NOT_STICKY;
+        }
+
+        // 2) Inject tun inbound and start core with FD.
+        try {
+            v2rayConfig.V2RAY_FULL_JSON_CONFIG = Utilities.ensureTunInbound(
+                    v2rayConfig.V2RAY_FULL_JSON_CONFIG, VPN_MTU);
+            int tunFd = mInterface.getFd();
+            Log.i("V2rayVPNService", "Starting core with native tunFd=" + tunFd);
+            if (!V2rayCoreManager.getInstance().startCore(v2rayConfig, tunFd)) {
+                Log.e("V2rayVPNService", "Failed to start v2ray core with tunFd");
+                stopAllProcess();
+                return START_NOT_STICKY;
+            }
+            Log.i("V2rayVPNService", "onStartCommand success => native TUN core started.");
+            return START_STICKY;
+        } catch (Exception e) {
+            Log.e("V2rayVPNService", "Failed to start native TUN core", e);
+            stopAllProcess();
+            return START_NOT_STICKY;
+        }
+    }
+
+    private int handleStopServiceCommand() {
+        V2rayCoreManager.getInstance().stopCore(false);
+        AppConfigs.V2RAY_CONFIG = null;
+        stopAllProcess();
+        return START_NOT_STICKY;
+    }
+
+    private int handleMeasureDelayCommand(Intent intent) {
+        final String delayUrl = intent.getStringExtra("DELAY_URL");
+        new Thread(() -> {
+            try {
+                String packageName = getPackageName();
+                Intent sendB = new Intent(packageName + ".CONNECTED_V2RAY_SERVER_DELAY");
+                sendB.setPackage(packageName);
+                sendB.putExtra("DELAY",
+                        String.valueOf(V2rayCoreManager.getInstance().getConnectedV2rayServerDelay(delayUrl)));
+                sendBroadcast(sendB);
+            } catch (Exception e) {
+                Log.w("V2rayVPNService", "Failed to send delay broadcast", e);
+            }
+        }, "MEASURE_CONNECTED_V2RAY_SERVER_DELAY").start();
         return START_STICKY;
     }
 
@@ -142,104 +160,10 @@ public class V2rayVPNService extends VpnService implements V2rayServicesListener
         builder.setMtu(VPN_MTU);
         builder.addAddress("26.26.26.1", 30);
 
-        // Force IPv4 path: sinkhole IPv6 so apps don't bypass a broken dual-stack route.
-        try {
-            builder.addAddress("fd00:1:fd00:1:fd00:1:fd00:1", 126);
-            builder.addRoute("::", 0);
-        } catch (Exception e) {
-            Log.w("V2rayVPNService", "IPv6 sinkhole not supported", e);
-        }
-
-        if (v2rayConfig.BYPASS_SUBNETS == null || v2rayConfig.BYPASS_SUBNETS.isEmpty()) {
-            builder.addRoute("0.0.0.0", 0);
-        } else {
-            for (String subnet : v2rayConfig.BYPASS_SUBNETS) {
-                String[] parts = subnet.split("/");
-                if (parts.length == 2) {
-                    try {
-                        builder.addRoute(parts[0], Integer.parseInt(parts[1]));
-                    } catch (Exception ignored) {
-                    }
-                }
-            }
-        }
-
-        // Per-app routing: VpnService.Builder forbids calling both addAllowedApplication
-        // and addDisallowedApplication on the same Builder.
-        final String selfPackage = getPackageName();
-        if (v2rayConfig.ALLOWED_APPS != null && !v2rayConfig.ALLOWED_APPS.isEmpty()) {
-            for (String app : v2rayConfig.ALLOWED_APPS) {
-                if (app == null || app.isEmpty()) {
-                    continue;
-                }
-                if (v2rayConfig.EXCLUDE_SELF && selfPackage.equals(app)) {
-                    continue;
-                }
-                try {
-                    builder.addAllowedApplication(app);
-                } catch (Exception e) {
-                    Log.w("V2rayVPNService", "Failed to add allowed application: " + app, e);
-                }
-            }
-        } else {
-            // Keep this process outside the VPN by default; when EXCLUDE_SELF is false,
-            // Xray's own outbound sockets are still protected via Libv2ray.useProtector -> protect(fd).
-            if (v2rayConfig.EXCLUDE_SELF) {
-                try {
-                    builder.addDisallowedApplication(selfPackage);
-                } catch (Exception e) {
-                    Log.w("V2rayVPNService", "Failed to exclude self from VPN", e);
-                }
-            }
-            if (v2rayConfig.BLOCKED_APPS != null) {
-                for (String app : v2rayConfig.BLOCKED_APPS) {
-                    if (app == null || app.isEmpty()) {
-                        continue;
-                    }
-                    try {
-                        builder.addDisallowedApplication(app);
-                    } catch (Exception ignored) {
-                    }
-                }
-            }
-        }
-
-        boolean addedDns = false;
-        try {
-            JSONObject json = new JSONObject(v2rayConfig.V2RAY_FULL_JSON_CONFIG);
-            JSONObject dnsObject = json.optJSONObject("dns");
-            if (dnsObject != null) {
-                JSONArray serversArray = dnsObject.optJSONArray("servers");
-                if (serversArray != null) {
-                    for (int i = 0; i < serversArray.length(); i++) {
-                        Object entry = serversArray.get(i);
-                        String candidate = null;
-                        if (entry instanceof String) {
-                            candidate = (String) entry;
-                        } else if (entry instanceof JSONObject) {
-                            candidate = ((JSONObject) entry).optString("address", null);
-                        }
-                        if (candidate != null && isPlainIpAddress(candidate)) {
-                            builder.addDnsServer(candidate);
-                            addedDns = true;
-                        }
-                    }
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        if (!addedDns) {
-            builder.addDnsServer("1.1.1.1");
-            builder.addDnsServer("8.8.8.8");
-        }
-
-        try {
-            if (mInterface != null) {
-                mInterface.close();
-                mInterface = null;
-            }
-        } catch (Exception ignored) {
-        }
+        configureRoutes(builder);
+        configureAppRouting(builder);
+        configureDnsServers(builder);
+        closeVpnInterfaceQuietly();
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false);
@@ -256,6 +180,124 @@ public class V2rayVPNService extends VpnService implements V2rayServicesListener
         } catch (Exception e) {
             Log.e("V2rayVPNService", "Failed to establish VPN interface", e);
             return false;
+        }
+    }
+
+    private void configureRoutes(Builder builder) {
+        // Force IPv4 path: sinkhole IPv6 so apps don't bypass a broken dual-stack route.
+        try {
+            builder.addAddress("fd00:1:fd00:1:fd00:1:fd00:1", 126);
+            builder.addRoute("::", 0);
+        } catch (Exception e) {
+            Log.w("V2rayVPNService", "IPv6 sinkhole not supported", e);
+        }
+
+        if (v2rayConfig.BYPASS_SUBNETS == null || v2rayConfig.BYPASS_SUBNETS.isEmpty()) {
+            builder.addRoute("0.0.0.0", 0);
+            return;
+        }
+        for (String subnet : v2rayConfig.BYPASS_SUBNETS) {
+            String[] parts = subnet.split("/");
+            if (parts.length == 2) {
+                try {
+                    builder.addRoute(parts[0], Integer.parseInt(parts[1]));
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private void configureAppRouting(Builder builder) {
+        // Per-app routing: VpnService.Builder forbids calling both addAllowedApplication
+        // and addDisallowedApplication on the same Builder.
+        final String selfPackage = getPackageName();
+        if (v2rayConfig.ALLOWED_APPS != null && !v2rayConfig.ALLOWED_APPS.isEmpty()) {
+            applyAllowedApplications(builder, selfPackage);
+        } else {
+            applyDisallowedApplications(builder, selfPackage);
+        }
+    }
+
+    private void applyAllowedApplications(Builder builder, String selfPackage) {
+        for (String app : v2rayConfig.ALLOWED_APPS) {
+            if (app == null || app.isEmpty()) {
+                continue;
+            }
+            if (v2rayConfig.EXCLUDE_SELF && selfPackage.equals(app)) {
+                continue;
+            }
+            try {
+                builder.addAllowedApplication(app);
+            } catch (Exception e) {
+                Log.w("V2rayVPNService", "Failed to add allowed application: " + app, e);
+            }
+        }
+    }
+
+    private void applyDisallowedApplications(Builder builder, String selfPackage) {
+        // Keep this process outside the VPN by default; when EXCLUDE_SELF is false,
+        // Xray's own outbound sockets are still protected via Libv2ray.useProtector -> protect(fd).
+        if (v2rayConfig.EXCLUDE_SELF) {
+            try {
+                builder.addDisallowedApplication(selfPackage);
+            } catch (Exception e) {
+                Log.w("V2rayVPNService", "Failed to exclude self from VPN", e);
+            }
+        }
+        if (v2rayConfig.BLOCKED_APPS == null) {
+            return;
+        }
+        for (String app : v2rayConfig.BLOCKED_APPS) {
+            if (app == null || app.isEmpty()) {
+                continue;
+            }
+            try {
+                builder.addDisallowedApplication(app);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void configureDnsServers(Builder builder) {
+        boolean addedDns = false;
+        try {
+            JSONObject json = new JSONObject(v2rayConfig.V2RAY_FULL_JSON_CONFIG);
+            JSONObject dnsObject = json.optJSONObject("dns");
+            JSONArray serversArray = dnsObject != null ? dnsObject.optJSONArray("servers") : null;
+            if (serversArray != null) {
+                for (int i = 0; i < serversArray.length(); i++) {
+                    String candidate = extractDnsServerAddress(serversArray.get(i));
+                    if (candidate != null && isPlainIpAddress(candidate)) {
+                        builder.addDnsServer(candidate);
+                        addedDns = true;
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        if (!addedDns) {
+            builder.addDnsServer("1.1.1.1");
+            builder.addDnsServer("8.8.8.8");
+        }
+    }
+
+    private static String extractDnsServerAddress(Object entry) {
+        if (entry instanceof String) {
+            return (String) entry;
+        }
+        if (entry instanceof JSONObject) {
+            return ((JSONObject) entry).optString("address", null);
+        }
+        return null;
+    }
+
+    private void closeVpnInterfaceQuietly() {
+        try {
+            if (mInterface != null) {
+                mInterface.close();
+                mInterface = null;
+            }
+        } catch (Exception ignored) {
         }
     }
 

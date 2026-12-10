@@ -350,52 +350,83 @@ public enum V2rayConfigUtilities {
     }
 
     private static func ensureTunInbound(_ root: inout [String: Any], tunName: String, mtu: Int) {
+        let tunTag = ensureTunInboundEntry(&root, tunName: tunName, mtu: mtu)
+        let dnsTag = ensureDnsConfig(&root)
+        let dnsOutboundTag = ensureDnsOutbound(&root)
+        let primaryOutboundTag = extractPrimaryOutboundTag(from: root)
+        ensureTunAndRoutingRules(
+            &root,
+            tunTag: tunTag,
+            dnsTag: dnsTag,
+            dnsOutboundTag: dnsOutboundTag,
+            primaryOutboundTag: primaryOutboundTag
+        )
+    }
+
+    private static func ensureTunInboundEntry(_ root: inout [String: Any], tunName: String, mtu: Int) -> String {
         var inbounds = (root["inbounds"] as? [[String: Any]]) ?? []
-        var hasTun = false
         var tunTag = "tun"
+        var hasTun = false
         for i in inbounds.indices {
             if let proto = inbounds[i]["protocol"] as? String, proto.lowercased() == "tun" {
                 hasTun = true
-                if let existingTag = inbounds[i]["tag"] as? String, !existingTag.isEmpty {
-                    tunTag = existingTag
-                } else {
-                    inbounds[i]["tag"] = tunTag
-                }
-                var settings = (inbounds[i]["settings"] as? [String: Any]) ?? [:]
-                settings["MTU"] = mtu
-                if settings["name"] == nil {
-                    settings["name"] = tunName
-                }
-                inbounds[i]["settings"] = settings
-
-                var sniffing = (inbounds[i]["sniffing"] as? [String: Any]) ?? [:]
-                sniffing["enabled"] = true
-                if sniffing["destOverride"] == nil {
-                    sniffing["destOverride"] = ["http", "tls", "quic"]
-                }
-                inbounds[i]["sniffing"] = sniffing
+                tunTag = configureExistingTunInbound(&inbounds[i], tunName: tunName, mtu: mtu)
                 break
             }
         }
-
         if !hasTun {
-            let tunInbound: [String: Any] = [
-                "tag": tunTag,
-                "protocol": "tun",
-                "settings": [
-                    "name": tunName,
-                    "MTU": mtu,
-                    "userLevel": 8
-                ],
-                "sniffing": [
-                    "enabled": true,
-                    "destOverride": ["http", "tls", "quic"]
-                ]
-            ]
-            inbounds.append(tunInbound)
+            inbounds.append(makeDefaultTunInbound(tag: tunTag, tunName: tunName, mtu: mtu))
         }
         root["inbounds"] = inbounds
+        return tunTag
+    }
 
+    private static func configureExistingTunInbound(
+        _ inbound: inout [String: Any],
+        tunName: String,
+        mtu: Int
+    ) -> String {
+        let tunTag: String
+        if let existingTag = inbound["tag"] as? String, !existingTag.isEmpty {
+            tunTag = existingTag
+        } else {
+            tunTag = "tun"
+            inbound["tag"] = tunTag
+        }
+
+        var settings = (inbound["settings"] as? [String: Any]) ?? [:]
+        settings["MTU"] = mtu
+        if settings["name"] == nil {
+            settings["name"] = tunName
+        }
+        inbound["settings"] = settings
+
+        var sniffing = (inbound["sniffing"] as? [String: Any]) ?? [:]
+        sniffing["enabled"] = true
+        if sniffing["destOverride"] == nil {
+            sniffing["destOverride"] = ["http", "tls", "quic"]
+        }
+        inbound["sniffing"] = sniffing
+        return tunTag
+    }
+
+    private static func makeDefaultTunInbound(tag: String, tunName: String, mtu: Int) -> [String: Any] {
+        return [
+            "tag": tag,
+            "protocol": "tun",
+            "settings": [
+                "name": tunName,
+                "MTU": mtu,
+                "userLevel": 8
+            ],
+            "sniffing": [
+                "enabled": true,
+                "destOverride": ["http", "tls", "quic"]
+            ]
+        ]
+    }
+
+    private static func ensureDnsConfig(_ root: inout [String: Any]) -> String {
         // Prefer IPv4 and ensure DNS servers exist unless the config already defines its own.
         var dns = (root["dns"] as? [String: Any]) ?? [:]
         let userDefinedDns = (dns["servers"] as? [Any]).map { !$0.isEmpty } ?? false
@@ -410,41 +441,66 @@ public enum V2rayConfigUtilities {
         }
         let dnsTag = (dns["tag"] as? String) ?? "dns"
         root["dns"] = dns
+        return dnsTag
+    }
 
+    private static func ensureDnsOutbound(_ root: inout [String: Any]) -> String {
         // Mirror Android's v2rayNG-style DNS hijack so DNS never leaks `direct` on filtered networks:
         // 1. Port 53 on the TUN inbound is routed to a `dns` outbound (`dns-out`).
         // 2. Xray DNS module upstream queries (`inboundTag: [dnsTag]`) go through the primary proxy outbound.
         var outbounds = (root["outbounds"] as? [[String: Any]]) ?? []
-        var dnsOutboundTag = "dns-out"
-        var hasDnsOutbound = false
         for outbound in outbounds {
             if (outbound["protocol"] as? String)?.lowercased() == "dns" {
-                hasDnsOutbound = true
                 if let existingTag = outbound["tag"] as? String, !existingTag.isEmpty {
-                    dnsOutboundTag = existingTag
+                    return existingTag
                 }
-                break
+                return "dns-out"
             }
         }
-        if !hasDnsOutbound {
-            outbounds.append([
-                "tag": dnsOutboundTag,
-                "protocol": "dns"
-            ])
-            root["outbounds"] = outbounds
-        }
+        outbounds.append([
+            "tag": "dns-out",
+            "protocol": "dns"
+        ])
+        root["outbounds"] = outbounds
+        return "dns-out"
+    }
 
-        let primaryOutboundTag = extractPrimaryOutboundTag(from: root)
-
+    private static func ensureTunAndRoutingRules(
+        _ root: inout [String: Any],
+        tunTag: String,
+        dnsTag: String,
+        dnsOutboundTag: String,
+        primaryOutboundTag: String
+    ) {
         var routing = (root["routing"] as? [String: Any]) ?? [:]
         if routing["domainStrategy"] == nil {
             routing["domainStrategy"] = "AsIs"
         }
         var rules = (routing["rules"] as? [[String: Any]]) ?? []
+        let prependedRules = buildMissingDnsRules(
+            existingRules: rules,
+            tunTag: tunTag,
+            dnsTag: dnsTag,
+            dnsOutboundTag: dnsOutboundTag,
+            primaryOutboundTag: primaryOutboundTag
+        )
+        if !prependedRules.isEmpty {
+            rules.insert(contentsOf: prependedRules, at: 0)
+            routing["rules"] = rules
+        }
+        root["routing"] = routing
+    }
 
+    private static func buildMissingDnsRules(
+        existingRules: [[String: Any]],
+        tunTag: String,
+        dnsTag: String,
+        dnsOutboundTag: String,
+        primaryOutboundTag: String
+    ) -> [[String: Any]] {
         var hasPortHijack = false
         var hasDnsModuleRule = false
-        for rule in rules {
+        for rule in existingRules {
             if (rule["outboundTag"] as? String) == dnsOutboundTag {
                 hasPortHijack = true
             }
@@ -469,10 +525,6 @@ public enum V2rayConfigUtilities {
                 "outboundTag": primaryOutboundTag
             ])
         }
-        if !prependedRules.isEmpty {
-            rules.insert(contentsOf: prependedRules, at: 0)
-            routing["rules"] = rules
-        }
-        root["routing"] = routing
+        return prependedRules
     }
 }
