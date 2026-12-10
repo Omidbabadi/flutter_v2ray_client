@@ -14,6 +14,42 @@ abstract class V2RayURL {
   /// The original URL string provided during construction.
   final String url;
 
+  /// Safely decodes a URI fragment into a remark string, falling back to the raw
+  /// fragment when it contains unescaped literal `%` characters.
+  static String safeDecodeFragment(String fragment) {
+    if (fragment.isEmpty) return '';
+    try {
+      return Uri.decodeFull(fragment.replaceAll('+', '%20'));
+    } on ArgumentError {
+      return fragment;
+    }
+  }
+
+  /// Safely percent-decodes a URI component (such as `uri.userInfo`), falling
+  /// back to the raw value if it contains invalid percent-escape sequences.
+  static String safeDecodeComponent(String value) {
+    if (value.isEmpty) return '';
+    try {
+      return Uri.decodeComponent(value);
+    } on ArgumentError {
+      return value;
+    }
+  }
+
+  /// Decodes standard or URL-safe Base64 (with or without padding and whitespace)
+  /// into a UTF-8 string.
+  static String decodeBase64Flexible(String input) {
+    var normalized = input
+        .replaceAll(RegExp(r'\s+'), '')
+        .replaceAll('-', '+')
+        .replaceAll('_', '/');
+    final rem = normalized.length % 4;
+    if (rem > 0) {
+      normalized += '=' * (4 - rem);
+    }
+    return utf8.decode(base64Decode(normalized));
+  }
+
   /// The security method for the connection (default: 'auto').
   String get security => 'auto';
 
@@ -212,11 +248,15 @@ abstract class V2RayURL {
       };
       if (headerType == 'http') {
         streamSetting['tcpSettings']['header']['type'] = 'http';
-        if (host != '' || path != '') {
+        if ((host != null && host.isNotEmpty) ||
+            (path != null && path.isNotEmpty)) {
+          final hosts = (host != null && host.isNotEmpty)
+              ? host.split(',')
+              : <String>[];
           streamSetting['tcpSettings']['header']['request'] = {
-            'path': path == null ? ['/'] : path.split(','),
+            'path': (path == null || path.isEmpty) ? ['/'] : path.split(','),
             'headers': {
-              'Host': host == null ? '' : host.split(','),
+              'Host': hosts,
               'User-Agent': [
                 'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/53.0.2785.143 Safari/537.36',
                 'Mozilla/5.0 (iPhone; CPU iPhone OS 10_0_2 like Mac OS X) AppleWebKit/601.1 (KHTML, like Gecko) CriOS/53.0.2785.109 Mobile/14A456 Safari/601.1.46',
@@ -232,17 +272,11 @@ abstract class V2RayURL {
             'version': '1.1',
             'method': 'GET',
           };
-          sni = streamSetting['tcpSettings']['header']['request']['headers']
-                          ['Host']
-                      .length >
-                  0
-              ? streamSetting['tcpSettings']['header']['request']['headers']
-                  ['Host'][0]
-              : sni;
+          sni = hosts.isNotEmpty ? hosts[0] : sni;
         }
       } else {
         streamSetting['tcpSettings']['header']['type'] = 'none';
-        sni = host != '' ? host ?? '' : '';
+        sni = (host != null && host.isNotEmpty) ? host : '';
       }
     } else if (transport == 'kcp') {
       streamSetting['kcpSettings'] = {
@@ -260,7 +294,7 @@ abstract class V2RayURL {
       };
     } else if (transport == 'ws') {
       streamSetting['wsSettings'] = {
-        'path': path ?? ['/'],
+        'path': (path == null || path.isEmpty) ? '/' : path,
         'headers': {'Host': host ?? ''},
         'maxEarlyData': null,
         'useBrowserForwarding': null,
@@ -269,13 +303,14 @@ abstract class V2RayURL {
       sni = streamSetting['wsSettings']['headers']['Host'];
     } else if (transport == 'h2' || transport == 'http') {
       streamSetting['network'] = 'h2';
-      streamSetting['h2Setting'] = {
-        'host': host?.split(',') ?? '',
-        'path': path ?? ['/'],
+      final hosts = (host != null && host.isNotEmpty)
+          ? host.split(',')
+          : <String>[];
+      streamSetting['httpSettings'] = {
+        'host': hosts,
+        'path': (path == null || path.isEmpty) ? '/' : path,
       };
-      sni = streamSetting['h2Setting']['host'].length > 0
-          ? streamSetting['h2Setting']['host'][0]
-          : sni;
+      sni = hosts.isNotEmpty ? hosts[0] : sni;
     } else if (transport == 'quic') {
       streamSetting['quicSettings'] = {
         'security': quicSecurity ?? 'none',
@@ -349,7 +384,7 @@ abstract class V2RayURL {
       streamSetting['realitySettings'] = null;
       streamSetting['tlsSettings'] = <String, dynamic>{
         'serverName': sni,
-        'alpn': alpns == '' ? null : alpns?.split(','),
+        'alpn': (alpns == null || alpns.isEmpty) ? null : alpns.split(','),
         'minVersion': null,
         'maxVersion': null,
         'preferServerCipherSuites': null,

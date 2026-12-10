@@ -1,5 +1,3 @@
-import 'dart:convert';
-
 import 'package:flutter_v2ray_client/url/url.dart';
 
 /// Socks URL parser and adapter to produce V2Ray configuration pieces.
@@ -12,7 +10,7 @@ class SocksURL extends V2RayURL {
   /// Throws [ArgumentError] if the url does not start with `socks://` or
   /// cannot be decoded into a valid URI.
   SocksURL({required super.url}) {
-    if (!url.startsWith('socks://')) {
+    if (!url.toLowerCase().startsWith('socks://')) {
       throw ArgumentError('url is invalid');
     }
     final temp = Uri.tryParse(url);
@@ -21,19 +19,37 @@ class SocksURL extends V2RayURL {
     }
     uri = temp;
     if (uri.userInfo.isNotEmpty) {
-      final userpass = utf8.decode(base64Decode(uri.userInfo));
-      username = userpass.split(':')[0];
-      password = userpass.substring(username!.length + 1);
+      final decodedUserInfo = V2RayURL.safeDecodeComponent(uri.userInfo);
+      final colonIdx = decodedUserInfo.indexOf(':');
+      if (colonIdx >= 0) {
+        username = decodedUserInfo.substring(0, colonIdx);
+        password = decodedUserInfo.substring(colonIdx + 1);
+      } else {
+        try {
+          final userpass = V2RayURL.decodeBase64Flexible(decodedUserInfo);
+          final idx = userpass.indexOf(':');
+          if (idx >= 0) {
+            username = userpass.substring(0, idx);
+            password = userpass.substring(idx + 1);
+          } else {
+            username = userpass;
+            password = '';
+          }
+        } catch (_) {
+          username = decodedUserInfo;
+          password = '';
+        }
+      }
     } else {
       username = null;
       password = null;
     }
   }
 
-  /// Username extracted from the URI user info (base64 decoded).
+  /// Username extracted from the URI user info (plain or base64 decoded).
   late final String? username;
 
-  /// Password extracted from the URI user info (base64 decoded).
+  /// Password extracted from the URI user info (plain or base64 decoded).
   late final String? password;
 
   /// The parsed URI object from the socks URL.
@@ -49,29 +65,31 @@ class SocksURL extends V2RayURL {
 
   /// Human-readable remark decoded from the URI fragment.
   @override
-  String get remark => Uri.decodeFull(uri.fragment.replaceAll('+', '%20'));
+  String get remark => V2RayURL.safeDecodeFragment(uri.fragment);
 
   /// Outbound configuration map for the socks protocol used by V2Ray core.
   @override
-  Map<String, dynamic> get outbound1 => {
-        'protocol': 'socks',
-        'settings': {
-          'servers': [
-            {
-              'address': address,
-              'level': level,
-              'method': 'chacha20-poly1305',
-              'ota': false,
-              'password': '',
-              'port': port,
-              'users': [
-                {'level': level, 'user': username, 'pass': password}
-              ]
-            }
-          ]
-        },
-        'streamSettings': streamSetting,
-        'tag': 'proxy',
-        'mux': {'concurrency': 8, 'enabled': false},
-      };
+  Map<String, dynamic> get outbound1 {
+    final server = <String, dynamic>{
+      'address': address,
+      'level': level,
+      'port': port,
+    };
+    final hasAuth = (username != null && username!.isNotEmpty) ||
+        (password != null && password!.isNotEmpty);
+    if (hasAuth) {
+      server['users'] = [
+        {'level': level, 'user': username ?? '', 'pass': password ?? ''}
+      ];
+    }
+    return {
+      'protocol': 'socks',
+      'settings': {
+        'servers': [server]
+      },
+      'streamSettings': streamSetting,
+      'tag': 'proxy',
+      'mux': {'concurrency': 8, 'enabled': false},
+    };
+  }
 }

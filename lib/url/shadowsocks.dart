@@ -1,35 +1,96 @@
-import 'dart:convert';
-
 import 'package:flutter_v2ray_client/url/url.dart';
 
 /// ShadowSocks URL parser and adapter to produce V2Ray configuration pieces.
 ///
-/// It parses a `ss://` share link into structured fields and exposes
-/// outbound and stream settings compatible with the V2Ray core.
+/// Supports legacy full-Base64 (`ss://BASE64(method:pass@host:port)#name`),
+/// SIP002 Base64 userInfo (`ss://BASE64(method:pass)@host:port#name`),
+/// and plain/SS-2022 (`ss://method:pass@host:port#name`) share links.
 class ShadowSocksURL extends V2RayURL {
   /// Creates a ShadowSocksURL by parsing the provided ss share link string.
   ///
   /// Throws [ArgumentError] if the url does not start with `ss://` or
   /// cannot be decoded into a valid URI.
   ShadowSocksURL({required super.url}) {
-    if (!url.startsWith('ss://')) {
+    if (!url.toLowerCase().startsWith('ss://')) {
       throw ArgumentError('url is invalid');
     }
-    final temp = Uri.tryParse(url);
-    if (temp == null) {
-      throw ArgumentError('url is invalid');
-    }
-    uri = temp;
-    if (uri.userInfo.isNotEmpty) {
-      var raw = uri.userInfo;
-      if (raw.length % 4 > 0) {
-        raw += '=' * (4 - raw.length % 4);
-      }
+
+    final withoutScheme = url.substring(5);
+    final hashIdx = withoutScheme.indexOf('#');
+    final beforeFragment =
+        hashIdx >= 0 ? withoutScheme.substring(0, hashIdx) : withoutScheme;
+    final rawFragment =
+        hashIdx >= 0 ? withoutScheme.substring(hashIdx + 1) : '';
+
+    final queryIdx = beforeFragment.indexOf('?');
+    final authority =
+        queryIdx >= 0 ? beforeFragment.substring(0, queryIdx) : beforeFragment;
+    final rawQuery =
+        queryIdx >= 0 ? beforeFragment.substring(queryIdx + 1) : null;
+
+    if (!authority.contains('@')) {
+      // Legacy full-Base64 format: ss://BASE64(method:password@host:port)#remark
+      final String decoded;
       try {
-        final methodpass = utf8.decode(base64Decode(raw));
-        method = methodpass.split(':')[0];
-        password = methodpass.substring(method.length + 1);
-      } catch (_) {}
+        decoded = V2RayURL.decodeBase64Flexible(authority);
+      } catch (_) {
+        throw ArgumentError('url is invalid');
+      }
+      final lastAt = decoded.lastIndexOf('@');
+      if (lastAt <= 0) {
+        throw ArgumentError('url is invalid');
+      }
+      final credPart = decoded.substring(0, lastAt);
+      final hostPortPart = decoded.substring(lastAt + 1);
+      final colonIdx = credPart.indexOf(':');
+      if (colonIdx <= 0) {
+        throw ArgumentError('url is invalid');
+      }
+      method = credPart.substring(0, colonIdx);
+      password = credPart.substring(colonIdx + 1);
+
+      final rebuilt = StringBuffer('ss://')
+        ..write(hostPortPart);
+      if (rawQuery != null) {
+        rebuilt
+          ..write('?')
+          ..write(rawQuery);
+      }
+      if (rawFragment.isNotEmpty) {
+        rebuilt
+          ..write('#')
+          ..write(rawFragment);
+      }
+      final parsed = Uri.tryParse(rebuilt.toString());
+      if (parsed == null) {
+        throw ArgumentError('url is invalid');
+      }
+      uri = parsed;
+    } else {
+      final temp = Uri.tryParse(url);
+      if (temp == null) {
+        throw ArgumentError('url is invalid');
+      }
+      uri = temp;
+      if (uri.userInfo.isNotEmpty) {
+        final decodedUserInfo = V2RayURL.safeDecodeComponent(uri.userInfo);
+        final colonIdx = decodedUserInfo.indexOf(':');
+        if (colonIdx > 0) {
+          // Plain SIP002 / SS-2022 format: method:password@host:port
+          method = decodedUserInfo.substring(0, colonIdx);
+          password = decodedUserInfo.substring(colonIdx + 1);
+        } else {
+          // SIP002 Base64 userInfo (standard or URL-safe, with or without padding)
+          try {
+            final methodpass = V2RayURL.decodeBase64Flexible(decodedUserInfo);
+            final idx = methodpass.indexOf(':');
+            if (idx > 0) {
+              method = methodpass.substring(0, idx);
+              password = methodpass.substring(idx + 1);
+            }
+          } catch (_) {}
+        }
+      }
     }
 
     if (uri.queryParameters.isNotEmpty) {
@@ -68,15 +129,15 @@ class ShadowSocksURL extends V2RayURL {
   int get port => uri.hasPort ? uri.port : super.port;
 
   @override
-  String get remark => Uri.decodeFull(uri.fragment.replaceAll('+', '%20'));
+  String get remark => V2RayURL.safeDecodeFragment(uri.fragment);
 
   /// The parsed URI object from the ss URL.
   late final Uri uri;
 
-  /// Encryption method extracted from the URI user info (base64 decoded).
+  /// Encryption method extracted from the URI user info.
   String method = 'none';
 
-  /// Password extracted from the URI user info (base64 decoded).
+  /// Password extracted from the URI user info.
   String password = '';
 
   @override

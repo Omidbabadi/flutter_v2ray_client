@@ -10,7 +10,7 @@ class VlessURL extends V2RayURL {
   /// Throws [ArgumentError] if the url does not start with `vless://` or
   /// cannot be decoded into a valid URI.
   VlessURL({required super.url}) {
-    if (!url.startsWith('vless://')) {
+    if (!url.toLowerCase().startsWith('vless://')) {
       throw ArgumentError('url is invalid');
     }
     final temp = Uri.tryParse(url);
@@ -58,7 +58,7 @@ class VlessURL extends V2RayURL {
 
   /// Human-readable remark decoded from the URI fragment.
   @override
-  String get remark => Uri.decodeFull(uri.fragment.replaceAll('+', '%20'));
+  String get remark => V2RayURL.safeDecodeFragment(uri.fragment);
 
   /// Outbound configuration map for the vless protocol used by V2Ray core.
   @override
@@ -72,7 +72,7 @@ class VlessURL extends V2RayURL {
               'port': port,
               'users': [
                 {
-                  'id': uri.userInfo,
+                  'id': V2RayURL.safeDecodeComponent(uri.userInfo),
                   'alterId': null,
                   'security': security,
                   'level': level,

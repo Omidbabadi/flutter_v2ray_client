@@ -13,6 +13,9 @@ class HysteriaURL extends V2RayURL {
   /// Throws [ArgumentError] if the url does not use a hysteria scheme or
   /// cannot be decoded into a valid URI.
   HysteriaURL({required super.url}) {
+    if (!url.contains('://')) {
+      throw ArgumentError('url is invalid');
+    }
     final scheme = url.split('://').first.toLowerCase();
     if (!const ['hysteria', 'hysteria2', 'hy', 'hy2'].contains(scheme)) {
       throw ArgumentError('url is invalid');
@@ -24,17 +27,54 @@ class HysteriaURL extends V2RayURL {
     uri = temp;
     // hysteria2 / hy2 are protocol version 2, hysteria / hy are version 1.
     version = (scheme == 'hysteria2' || scheme == 'hy2') ? 2 : 1;
-    auth = uri.userInfo;
+    auth = V2RayURL.safeDecodeComponent(uri.userInfo);
+
+    // Obfuscation parameters (`obfs=salamander&obfs-password=...`).
+    obfs = _tlsParam('obfs');
+    obfsPassword = _tlsParam('obfs-password') ?? _tlsParam('obfs_password');
+
+    // Port-hopping range (`mport=20000-30000`).
+    mport = _tlsParam('mport');
+
+    // ALPN list (`alpn=h3` or `alpn=h3,h2`).
+    final alpnParam = _tlsParam('alpn');
+    alpn = alpnParam
+        ?.split(',')
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (alpn != null && alpn!.isEmpty) {
+      alpn = null;
+    }
 
     // The `fm` (final mask) parameter carries a JSON object describing the
     // obfuscation/masking applied to the underlying UDP transport.
     final fm = uri.queryParameters['fm'];
     if (fm != null && fm.isNotEmpty) {
       try {
-        finalmask = jsonDecode(fm);
+        final decoded = jsonDecode(fm);
+        if (decoded is Map<String, dynamic>) {
+          finalmask = decoded;
+        }
       } catch (_) {
         finalmask = null;
       }
+    }
+
+    // If explicit `fm` was not supplied, synthesize Xray finalmask from `obfs` / `obfs-password`.
+    if (finalmask == null &&
+        obfs != null &&
+        obfs!.isNotEmpty &&
+        obfsPassword != null &&
+        obfsPassword!.isNotEmpty) {
+      finalmask = {
+        'udp': [
+          {
+            'type': obfs,
+            'settings': {'password': obfsPassword},
+          }
+        ],
+      };
     }
 
     // Idle timeout (seconds) for UDP connections. Optional; Xray defaults to 60.
@@ -46,7 +86,10 @@ class HysteriaURL extends V2RayURL {
     final mq = uri.queryParameters['masquerade'];
     if (mq != null && mq.isNotEmpty) {
       try {
-        masquerade = jsonDecode(mq);
+        final decoded = jsonDecode(mq);
+        if (decoded is Map<String, dynamic>) {
+          masquerade = decoded;
+        }
       } catch (_) {
         masquerade = null;
       }
@@ -59,10 +102,22 @@ class HysteriaURL extends V2RayURL {
   /// Hysteria protocol version (1 or 2).
   late final int version;
 
-  /// Authentication string extracted from the URI user info.
+  /// Authentication string extracted from the URI user info (percent-decoded).
   late final String auth;
 
-  /// Parsed `fm` (final mask) object, or null when absent/invalid.
+  /// Optional obfuscation type (e.g., `salamander`).
+  String? obfs;
+
+  /// Optional obfuscation password (`obfs-password`).
+  String? obfsPassword;
+
+  /// Optional UDP port-hopping range (`mport`).
+  String? mport;
+
+  /// Optional ALPN protocol list (`alpn`).
+  List<String>? alpn;
+
+  /// Parsed `fm` (final mask) object, or synthesized from `obfs`/`obfs-password`, or null.
   Map<String, dynamic>? finalmask;
 
   /// Idle timeout (seconds) for UDP connections, or null to use Xray's default.
@@ -81,7 +136,7 @@ class HysteriaURL extends V2RayURL {
 
   /// Human-readable remark decoded from the URI fragment.
   @override
-  String get remark => Uri.decodeFull(uri.fragment.replaceAll('+', '%20'));
+  String get remark => V2RayURL.safeDecodeFragment(uri.fragment);
 
   String? _tlsParam(String key) {
     final value = uri.queryParameters[key];
@@ -91,9 +146,18 @@ class HysteriaURL extends V2RayURL {
   /// Outbound configuration map for the hysteria protocol used by Xray core.
   @override
   Map<String, dynamic> get outbound1 {
-    final sni = _tlsParam('sni');
+    final sni = _tlsParam('sni') ?? _tlsParam('peer');
     final pin = _tlsParam('pcs') ?? _tlsParam('pinSHA256');
     final vcn = _tlsParam('vcn');
+    final hysteriaSettings = <String, dynamic>{
+      'version': version,
+      'auth': auth,
+      'udpIdleTimeout': udpIdleTimeout,
+      'masquerade': masquerade,
+    };
+    if (mport != null) {
+      hysteriaSettings['udphop'] = {'port': mport};
+    }
     return {
       'tag': 'proxy',
       'protocol': 'hysteria',
@@ -107,16 +171,12 @@ class HysteriaURL extends V2RayURL {
         'security': uri.queryParameters['security'] ?? 'tls',
         'tlsSettings': {
           'serverName': sni,
+          'alpn': alpn,
           'fingerprint': _tlsParam('fp'),
           'pinnedPeerCertSha256': pin,
           'verifyPeerCertByName': vcn,
         },
-        'hysteriaSettings': {
-          'version': version,
-          'auth': auth,
-          'udpIdleTimeout': udpIdleTimeout,
-          'masquerade': masquerade,
-        },
+        'hysteriaSettings': hysteriaSettings,
         'finalmask': finalmask,
       },
       'mux': {'enabled': false},

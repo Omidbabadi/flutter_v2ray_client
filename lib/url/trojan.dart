@@ -10,7 +10,7 @@ class TrojanURL extends V2RayURL {
   /// Throws [ArgumentError] if the url does not start with `trojan://` or
   /// cannot be decoded into a valid URI.
   TrojanURL({required super.url}) {
-    if (!url.startsWith('trojan://')) {
+    if (!url.toLowerCase().startsWith('trojan://')) {
       throw ArgumentError('url is invalid');
     }
     final temp = Uri.tryParse(url);
@@ -32,9 +32,14 @@ class TrojanURL extends V2RayURL {
         extra: uri.queryParameters['extra'],
       );
 
+      final querySni = uri.queryParameters['sni'];
+      final resolvedSni = (querySni != null && querySni.isNotEmpty)
+          ? querySni
+          : (sni.isNotEmpty ? sni : address);
+
       super.populateTlsSettings(
         streamSecurity: uri.queryParameters['security'] ?? 'tls',
-        sni: uri.queryParameters['sni'] ?? sni,
+        sni: resolvedSni,
         fingerprint: uri.queryParameters['fp'] ??
             streamSetting['tlsSettings']?['fingerprint'] ??
             'randomized',
@@ -50,7 +55,7 @@ class TrojanURL extends V2RayURL {
     } else {
       super.populateTlsSettings(
         streamSecurity: 'tls',
-        sni: '',
+        sni: address,
         fingerprint:
             streamSetting['tlsSettings']?['fingerprint'] ?? 'randomized',
         alpns: null,
@@ -77,7 +82,7 @@ class TrojanURL extends V2RayURL {
 
   /// Human-readable remark decoded from the URI fragment.
   @override
-  String get remark => Uri.decodeFull(uri.fragment.replaceAll('+', '%20'));
+  String get remark => V2RayURL.safeDecodeFragment(uri.fragment);
 
   /// Outbound configuration map for the trojan protocol used by V2Ray core.
   @override
@@ -91,7 +96,7 @@ class TrojanURL extends V2RayURL {
               'address': address,
               'method': 'chacha20-poly1305',
               'ota': false,
-              'password': uri.userInfo,
+              'password': V2RayURL.safeDecodeComponent(uri.userInfo),
               'port': port,
               'level': level,
               'email': null,

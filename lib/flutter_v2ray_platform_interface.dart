@@ -56,8 +56,13 @@ abstract class FlutterV2rayPlatform extends PlatformInterface {
   /// [remark] is a string identifier for the connection.
   /// [config] is the V2Ray configuration in JSON format.
   /// [notificationDisconnectButtonName] is the text for the disconnect button in notifications.
-  /// [blockedApps] is an optional list of apps to block.
-  /// [bypassSubnets] is an optional list of subnets to bypass.
+  /// [blockedApps] is an optional list of Android package names to exclude from the VPN.
+  /// [allowedApplications] is an optional list of Android package names to exclusively
+  /// route through the VPN (uses `addAllowedApplication`; when non-empty, [blockedApps] is ignored).
+  /// [excludeSelf] controls whether the host app itself is excluded from the Android VPN interface
+  /// (defaults to `true`).
+  /// [bypassSubnets] is an optional list of CIDRs routed through the VPN tunnel (included routes;
+  /// when null or empty, `0.0.0.0/0` is routed through the VPN).
   /// [proxyOnly] is a boolean indicating whether to use proxy-only mode (default is false).
   /// [trafficLimitBytes] stops the tunnel natively once upload + download for
   /// this session reaches it (0 = no limit).
@@ -67,6 +72,8 @@ abstract class FlutterV2rayPlatform extends PlatformInterface {
     required String config,
     required String notificationDisconnectButtonName,
     List<String>? blockedApps,
+    List<String>? allowedApplications,
+    bool excludeSelf = true,
     List<String>? bypassSubnets,
     bool proxyOnly = false,
     int trafficLimitBytes = 0,
@@ -79,6 +86,9 @@ abstract class FlutterV2rayPlatform extends PlatformInterface {
   Future<void> stopV2Ray() {
     throw UnimplementedError('stopV2Ray() has not been implemented.');
   }
+
+  /// Releases resources held by the platform implementation (such as the status stream subscription).
+  Future<void> dispose() async {}
 
   /// Measures the delay to a V2Ray server using the provided configuration and URL.
   /// [config] is the V2Ray configuration in JSON format.
